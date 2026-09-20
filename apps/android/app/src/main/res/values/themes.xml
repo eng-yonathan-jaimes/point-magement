@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose supplies the real theme; this only covers the window
+         before the first frame. -->
+    <style name="Theme.PointManagement" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#12141A</item>
+        <item name="android:windowBackground">#12141A</item>
+    </style>
+</resources>

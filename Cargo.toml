@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/ffi",
+    "crates/wasm",
+    "apps/windows/src-tauri",
+]
+# The server is its own workspace root. See the comment at the top of
+# crates/server/Cargo.toml for why it cannot share this lockfile.
+exclude = ["crates/server"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98.1"
+license = "UNLICENSED"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+# The docs in this repo are prose, and prose names products: UniFFI, Tauri,
+# OkHttp, MessagePack, OPFS. Backticking every one of them makes the
+# rendered output worse, not better.
+doc_markdown = "allow"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.release.package.pm-wasm]
+opt-level = "z"

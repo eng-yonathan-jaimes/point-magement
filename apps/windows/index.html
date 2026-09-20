@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Point Management</title>
+  </head>
+  <body>
+    <header>
+      <h1>Point Management</h1>
+      <div class="header-right">
+        <span id="sync-state" class="badge">checking</span>
+        <button id="sync">Sync</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="panel">
+        <h2>Members</h2>
+        <div class="row">
+          <input id="new-member-name" type="text" placeholder="Name" />
+          <button id="add-member">Add</button>
+        </div>
+        <div id="member-list" class="member-list"></div>
+      </section>
+
+      <section class="panel">
+        <h2>Points</h2>
+        <div class="row">
+          <input id="amount" type="number" min="1" step="1" placeholder="Amount" />
+          <input id="reason" type="text" placeholder="Reason" />
+        </div>
+        <div class="row">
+          <button id="earn">Add points</button>
+          <button id="spend">Redeem points</button>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <pre id="status" class="status">starting</pre>
+      <small>Device <code id="device-id">unknown</code></small>
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

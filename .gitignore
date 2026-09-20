@@ -1,0 +1,46 @@
+# Rust
+# Not anchored: crates/server is a separate workspace root and has its own
+# target/ directory, as does apps/windows/src-tauri under some tooling.
+target/
+**/*.rs.bk
+
+# Secrets / local env
+.env
+.env.*
+!.env.example
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# Tauri
+apps/windows/target/
+apps/windows/src-tauri/gen/
+
+# Android
+apps/android/.gradle/
+apps/android/build/
+apps/android/**/build/
+apps/android/local.properties
+apps/android/.cxx/
+apps/android/app/src/main/jniLibs/
+apps/android/app/src/main/java/uniffi/
+
+# Generated UniFFI / wasm artifacts
+crates/wasm/pkg/
+bindings/
+
+# Local databases
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+
+# Editors / OS
+.idea/
+.vscode/*
+!.vscode/extensions.json
+.DS_Store
+Thumbs.db

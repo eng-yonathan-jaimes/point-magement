@@ -1,0 +1,16 @@
+# Android linkers are supplied by the NDK. `cargo ndk` sets these automatically;
+# the explicit entries below let a bare `cargo build --target ...` work too,
+# provided ANDROID_NDK_HOME/toolchains/llvm/prebuilt/<host>/bin is on PATH.
+
+[target.aarch64-linux-android]
+linker = "aarch64-linux-android24-clang"
+
+[target.armv7-linux-androideabi]
+linker = "armv7a-linux-androideabi24-clang"
+
+[target.x86_64-linux-android]
+linker = "x86_64-linux-android24-clang"
+
+[alias]
+xtest = "test --workspace --all-features"
+xlint = "clippy --workspace --all-targets --all-features -- -D warnings"

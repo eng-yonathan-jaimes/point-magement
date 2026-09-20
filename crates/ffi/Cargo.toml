@@ -1,0 +1,35 @@
+[package]
+name = "pm-ffi"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "UniFFI surface consumed by the Android/Kotlin shell."
+
+[lints]
+workspace = true
+
+[lib]
+# cdylib is what Android loads; lib keeps the crate usable from Rust tests.
+crate-type = ["cdylib", "lib"]
+name = "pm_ffi"
+
+[features]
+# Pulls in the UniFFI command line, which drags clap into the build. Kept
+# behind a feature so the shipped .so does not carry it.
+cli = ["uniffi/cli"]
+
+[dependencies]
+pm-core = { path = "../core" }
+thiserror = "2.0.20"
+# Proc-macro bindings, no UDL file and so no build script.
+uniffi = "0.32.1"
+
+# Generate the Kotlin bindings with:
+#   cargo run -p pm-ffi --features cli --bin uniffi-bindgen -- \
+#       generate --library <path to libpm_ffi.so> --language kotlin --out-dir <dir>
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]

@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Fail on warnings everywhere, so lint debt cannot accumulate quietly.
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # The client workspace and the server workspace have separate lockfiles
+  # (see docs/adr/0004). Both must be checked; a change to crates/core can
+  # break one and not the other, because the server builds it with
+  # default-features off.
+  core:
+    name: Core and client crates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy -p pm-core -p pm-ffi --all-targets --all-features
+
+      - name: Test
+        run: cargo test -p pm-core --all-features
+
+      - name: Test without the SQLite store
+        run: cargo test -p pm-core --no-default-features
+
+  server:
+    name: Server
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: point
+          POSTGRES_USER: point
+          POSTGRES_DB: point_management
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.1"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/server
+
+      - name: Clippy
+        run: cargo clippy --manifest-path crates/server/Cargo.toml --all-targets
+
+      - name: Test
+        run: cargo test --manifest-path crates/server/Cargo.toml
+        env:
+          DATABASE_URL: postgres://point:point@localhost:5432/point_management
+          AUTH_SIGNING_KEY: ci-only-key-that-is-long-enough-to-pass
+
+  wasm:
+    name: Browser target
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.1"
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      # sqlite-wasm-rs compiles SQLite to wasm with clang.
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Check
+        run: cargo check -p pm-wasm --target wasm32-unknown-unknown
+
+  web:
+    name: Web shell
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+      # Typecheck only. Building needs wasm-pack, which the `wasm` job
+      # already proves compiles.
+      - run: npx tsc --noEmit
+
+  android:
+    name: Android shell
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.1"
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: android-actions/setup-android@v3
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Install NDK
+        run: sdkmanager --install "ndk;27.2.12479018"
+
+      - name: Assemble
+        working-directory: apps/android
+        run: ./gradlew assembleDebug --stacktrace

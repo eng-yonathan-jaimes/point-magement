@@ -1,0 +1,32 @@
+[package]
+name = "pm-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Shared domain, event log, local store and sync engine."
+
+[lints]
+workspace = true
+
+[features]
+default = ["sqlite"]
+# The rusqlite-backed store, used by all three shells.
+#
+# `bundled` compiles SQLite from source on native targets. On
+# wasm32-unknown-unknown rusqlite swaps its FFI for sqlite-wasm-rs, so the
+# same line yields a wasm-safe build and `bundled` degrades to a no-op there.
+#
+# Off for the server, which has no local log and no reason to carry a C
+# toolchain dependency.
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+rmp-serde = "1.3.1"
+rusqlite = { version = "0.40.2", features = ["bundled"], optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.20"
+ulid = { version = "3.0.0", features = ["serde"] }
+
+[dev-dependencies]

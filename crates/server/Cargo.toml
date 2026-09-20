@@ -1,0 +1,77 @@
+# The server is a separate workspace root, not a member of the repo
+# workspace. This is forced, not stylistic.
+#
+# sqlx 0.9 carries an optional `sqlx-sqlite` driver that wants
+# libsqlite3-sys >=0.30.1,<0.38, while rusqlite 0.40 (used by the client
+# core) requires libsqlite3-sys 0.38. Both declare `links = "sqlite3"`, and
+# Cargo enforces `links` uniqueness across the whole resolution graph,
+# including optional dependencies that no feature actually turns on. One
+# lockfile therefore cannot hold both, even though no binary ever links
+# both.
+#
+# Two lockfiles also match how these ship: the server is one binary on one
+# VPS, the clients are three shells on devices we do not control.
+#
+# Build it with:
+#   cargo build --manifest-path crates/server/Cargo.toml
+
+[workspace]
+members = ["."]
+
+[package]
+name = "pm-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+license = "UNLICENSED"
+publish = false
+description = "Sync and identity server backed by PostgreSQL."
+
+[lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+# Mirrors the root workspace lint table. It has to be spelled out again
+# because this crate is a separate workspace root and cannot inherit it.
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+# The docs here are prose, and prose names products: MessagePack, Postgres.
+doc_markdown = "allow"
+
+[dependencies]
+anyhow = "1.0.104"
+axum = "0.8.9"
+pm-core = { path = "../core", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+# `macros` is here only for `sqlx::migrate!`, which embeds the migrations
+# directory at compile time and needs no database. The `query!` family does
+# need a live database or an offline cache, so this crate uses the runtime
+# query API instead; see the note at the top of src/repo.rs.
+sqlx = { version = "0.9.0", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls-ring",
+    "postgres",
+    "migrate",
+    "macros",
+] }
+thiserror = "2.0.20"
+tokio = { version = "1.53.1", features = [
+    "rt-multi-thread",
+    "macros",
+    "signal",
+    "net",
+] }
+tower-http = { version = "0.7.1", features = ["trace"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[dev-dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

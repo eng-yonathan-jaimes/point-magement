@@ -1,0 +1,28 @@
+[package]
+name = "pm-windows"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Windows desktop shell, built on Tauri."
+
+[lints]
+workspace = true
+
+[lib]
+# Tauri builds the app logic as a library so the same code can be driven
+# from the desktop binary and from a mobile target later.
+name = "pm_windows_lib"
+crate-type = ["staticlib", "cdylib", "lib"]
+
+[build-dependencies]
+tauri-build = { version = "2.6.3", features = ["codegen"] }
+
+[dependencies]
+pm-core = { path = "../../../crates/core" }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
+serde = { version = "1.0.229", features = ["derive"] }
+tauri = "2.11.6"
+tauri-plugin-opener = "2.5.5"
+thiserror = "2.0.20"
