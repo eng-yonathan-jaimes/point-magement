@@ -546,6 +546,23 @@ the QR fallback can be copied by any photo anyway (section 3, "Chip scheme").
 - Exports and reports.
 - **Risk:** scope creep close to the event. Freeze features one week before.
 
+### Phase 4: ready for the event
+
+Added 2026-10-15, after Phase 3 finished early.
+
+**Done:** taps stamped from time since boot, so a changed phone clock cannot
+move them (section 3, "Clock handling"); the load test, passed on a
+development PC (section 6, "Load"); the deployment kit in `deploy/` with
+HTTPS, hourly backups and least privilege (migration 0007); signed release
+builds of the phone app, refused without an HTTPS server; the printable
+checklist `docs/lista_dia_del_evento.md`.
+
+**Left, in order:** rent the VPS and domain and follow `deploy/README.md`;
+run the load test there before the real data goes in; build the release app
+and the Windows installer against the real address; try the release app on
+one phone; the venue drills and the dress rehearsal from the checklist.
+The deployment kit has not run yet: Docker is not on the development PC.
+
 ---
 
 ## 6. Testing strategy
