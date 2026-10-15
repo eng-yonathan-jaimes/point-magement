@@ -1,0 +1,29 @@
+# HTTPS for the event's server. Caddy gets and renews the certificate from
+# Let's Encrypt by itself; {$DOMAIN} comes from deploy/.env.
+
+{$DOMAIN} {
+	# The API, its live change stream (/v1/events) included. Streamed
+	# answers are passed on at once, never held back to fill a buffer.
+	handle /v1/* {
+		reverse_proxy api:8080 {
+			flush_interval -1
+		}
+	}
+	handle /health {
+		reverse_proxy api:8080
+	}
+
+	# The admin panel and the public leaderboard (#/tablero). The API
+	# compresses its own answers, so only these files are compressed here.
+	handle {
+		root * /srv/panel
+		encode zstd gzip
+		file_server
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+}

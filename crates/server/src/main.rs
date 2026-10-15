@@ -4,7 +4,15 @@
 //! pm-server                      run the API
 //! pm-server create-admin USER    create the first admin; the password is
 //!                                read from PM_ADMIN_PASSWORD
+//! pm-server migrate              apply the migrations and, given
+//!                                PM_API_ROLE and PM_API_PASSWORD, set up the
+//!                                API's restricted role (migration 0007)
 //! ```
+//!
+//! In development the server migrates as it starts. On the server the
+//! migrations run once per deploy as the database owner (`migrate`), and the
+//! API itself logs in as the restricted role with `MIGRATE_ON_START=false`,
+//! since that role may not change the schema.
 
 use anyhow::{Context, Result, bail};
 use axum::http::{HeaderName, Method, header};
@@ -23,6 +31,11 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 async fn main() -> Result<()> {
     init_tracing();
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("migrate") {
+        return migrate().await;
+    }
+
     let config = Config::from_env()?;
 
     let db = PgPoolOptions::new()
@@ -31,12 +44,13 @@ async fn main() -> Result<()> {
         .await
         .context("could not connect to Postgres")?;
 
-    sqlx::migrate!("../../migrations")
-        .run(&db)
-        .await
-        .context("migrations failed")?;
+    if migrate_on_start() {
+        sqlx::migrate!("../../migrations")
+            .run(&db)
+            .await
+            .context("migrations failed")?;
+    }
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None => serve(config, db).await,
         Some("create-admin") => {
@@ -47,6 +61,50 @@ async fn main() -> Result<()> {
         }
         Some(other) => bail!("unknown command {other:?}"),
     }
+}
+
+/// Whether to migrate on start: yes, unless `MIGRATE_ON_START=false`.
+/// unset -> true, "false" -> false
+fn migrate_on_start() -> bool {
+    !matches!(
+        std::env::var("MIGRATE_ON_START").as_deref().map(str::trim),
+        Ok("false" | "0" | "no")
+    )
+}
+
+/// Applies the migrations as the database owner, then sets up the API's
+/// restricted role when `PM_API_ROLE` and `PM_API_PASSWORD` are given.
+/// `pm-server migrate` -> schema current, role `pm_api` refreshed
+async fn migrate() -> Result<()> {
+    let url = std::env::var("DATABASE_URL").context("DATABASE_URL is not set")?;
+    let db = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .context("could not connect to Postgres")?;
+    sqlx::migrate!("../../migrations")
+        .run(&db)
+        .await
+        .context("migrations failed")?;
+    tracing::info!("migrations applied");
+
+    if let (Ok(role), Ok(password)) = (
+        std::env::var("PM_API_ROLE"),
+        std::env::var("PM_API_PASSWORD"),
+    ) {
+        anyhow::ensure!(
+            password.len() >= 16,
+            "PM_API_PASSWORD must be at least 16 characters"
+        );
+        sqlx::query("SELECT grant_api_role($1, $2)")
+            .bind(&role)
+            .bind(&password)
+            .execute(&db)
+            .await
+            .context("could not set up the API role")?;
+        tracing::info!(%role, "API role set up");
+    }
+    Ok(())
 }
 
 /// Serves HTTP requests.

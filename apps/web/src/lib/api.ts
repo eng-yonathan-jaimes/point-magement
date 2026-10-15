@@ -9,15 +9,17 @@ export const PROTOCOL_VERSION = "1";
 const CONTENT_TYPE = "application/msgpack";
 
 /**
- * Guesses API address.
+ * Guesses API address. In development the panel runs on Vite's port 5173
+ * beside the API on 8080; on the server Caddy serves both from one address.
  * page at http://192.168.1.5:5173 -> "http://192.168.1.5:8080"
+ * page at https://puntos.example.org -> "https://puntos.example.org"
  */
 function defaultApiUrl(): string {
-  const { protocol, hostname } = window.location;
-  if ((protocol === "http:" || protocol === "https:") && hostname !== "tauri.localhost") {
-    return `${protocol}//${hostname}:8080`;
+  const { protocol, hostname, port, origin } = window.location;
+  if ((protocol !== "http:" && protocol !== "https:") || hostname === "tauri.localhost") {
+    return "http://localhost:8080";
   }
-  return "http://localhost:8080";
+  return port === "5173" ? `${protocol}//${hostname}:8080` : origin;
 }
 
 export const API_URL: string = (import.meta.env.VITE_API_URL ?? defaultApiUrl()).replace(

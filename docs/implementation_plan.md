@@ -463,9 +463,10 @@ Phase 3 waits until after the event unless weeks 2 to 6 finish early.
 
 Left for later, on purpose:
 
-- **Least privilege** (section 4, security item): the restricted database
-  role is created when the VPS is set up, because roles live outside a
-  single database and outside migrations.
+- **Least privilege** (section 4, security item): done 2026-10-15. Migration
+  0007 makes the point functions run as the owner and adds
+  `grant_api_role`, which `pm-server migrate` calls on every deploy to
+  create or refresh the API's role `pm_api` (see deploy/README.md).
 - **Bounding tap times by last contact:** dropped on 2026-10-15 in favour of
   stamping taps from time since boot; see section 3, "Clock handling".
   `record_scan` still accepts `p_not_before`, unused.

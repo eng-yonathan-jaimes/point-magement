@@ -5,3 +5,7 @@
 
 # UniFFI-generated bindings are reached from native code.
 -keep class uniffi.** { *; }
+
+# JNA's desktop-only window helpers (Native$AWT) name java.awt classes that
+# Android does not have. Nothing on a phone calls them.
+-dontwarn java.awt.**

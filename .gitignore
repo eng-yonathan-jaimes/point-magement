@@ -30,6 +30,10 @@ apps/android/app/src/main/java/uniffi/
 # Generated UniFFI / wasm artifacts
 bindings/
 
+# Server backups (deploy/backup.sh)
+deploy/backups/
+*.dump
+
 # Local databases
 *.db
 *.db-journal

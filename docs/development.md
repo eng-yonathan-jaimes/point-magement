@@ -85,6 +85,12 @@ everyone else from the admin panel:
 PM_ADMIN_PASSWORD='at-least-8-chars' cargo run --manifest-path crates/server/Cargo.toml -- create-admin admin
 ```
 
+On the event's server the migrations run separately, as the database owner,
+with `pm-server migrate`, and the API logs in as a restricted role that can
+change points only through the point functions (migration 0007). Setting
+`MIGRATE_ON_START=false` stops the server migrating as it starts. All of
+that is set up by `deploy/docker-compose.yml`; see deploy/README.md.
+
 ### Live updates
 
 Every client keeps `GET /v1/events` open, a server-sent event stream. After
@@ -164,7 +170,34 @@ bindings from the compiled library. Debug builds target `arm64-v8a` only;
 release builds all three ABIs.
 
 To prepare shirts, log in on the phone as someone with the "Registrar
-participantes" permission and use "Grabar chip" from the menu.
+participantes" permission and use "Grabar chip de camiseta" in "Personas".
+
+### The release app for the event
+
+Release builds are signed, shrunk, speak HTTPS only, and carry all three
+ABIs. The signing key lives outside the repository (on the development PC,
+`C:\Users\Developer\llaves\puntos-release.jks`); its path and passwords go
+in `local.properties`:
+
+```properties
+pm.serverUrl=https://puntos.example.org
+pm.release.storeFile=C:/Users/Developer/llaves/puntos-release.jks
+pm.release.storePassword=…
+pm.release.keyAlias=puntos
+pm.release.keyPassword=…
+```
+
+**Back up the key file and its passwords** somewhere safe: phones that have
+the app accept an update only if it is signed with the same key. Then:
+
+```sh
+./gradlew assembleRelease     # app/build/outputs/apk/release/app-release.apk
+```
+
+The build refuses to start without an `https://` server address, the chip
+key, or the signing key, rather than producing an app that fails on the day.
+A release cannot be installed over a debug build (different keys): uninstall
+the debug app from a phone first.
 
 ### A Windows editing trap
 
@@ -180,22 +213,27 @@ id, late uploads with earlier tap times, and the activity check every five
 seconds. It then ends the activity and checks that every participant was
 counted once, that places run without gaps, and `check_invariants()`.
 
-**Never point it at the event's server.** It imports participants, creates a
-stage, a contest and staff users, and starts an activity. Give it a server and
-database of its own:
+**Never point it at a database holding the event's data.** It imports
+participants, creates a stage, a contest and staff users, and starts an
+activity. Give it a server and database of its own:
 
 ```sh
 psql -U postgres -c "CREATE DATABASE pm_load"
 # in one terminal: the server under test, on its own port and database
-DATABASE_URL=postgres://…/pm_load BIND_ADDR=127.0.0.1:8081 PM_ADMIN_PASSWORD=… \n  cargo run --release --manifest-path crates/server/Cargo.toml -- create-admin admin
-DATABASE_URL=postgres://…/pm_load BIND_ADDR=127.0.0.1:8081 \n  cargo run --release --manifest-path crates/server/Cargo.toml
+DATABASE_URL=postgres://…/pm_load BIND_ADDR=127.0.0.1:8081 PM_ADMIN_PASSWORD=… \
+  cargo run --release --manifest-path crates/server/Cargo.toml -- create-admin admin
+DATABASE_URL=postgres://…/pm_load BIND_ADDR=127.0.0.1:8081 \
+  cargo run --release --manifest-path crates/server/Cargo.toml
 # in another: the phones
-cargo run --release --manifest-path crates/server/Cargo.toml --features loadtest --bin loadtest -- \n  --server http://127.0.0.1:8081 --password … --phones 50 --seconds 90 \n  --database-url postgres://…/pm_load
+cargo run --release --manifest-path crates/server/Cargo.toml --features loadtest --bin loadtest -- \
+  --server http://127.0.0.1:8081 --password … --phones 50 --seconds 90 \
+  --database-url postgres://…/pm_load
 ```
 
 It passes when nothing failed, the p95 answer time is under `--p95-ms` (300 by
 default), and every rule held. Run it once more on the event's server before
-the event, against a copy of the database or before the real data is loaded.
+the real data goes in, then start that database again from empty; see
+deploy/README.md.
 
 ## What is verified
 
@@ -207,12 +245,13 @@ the event, against a copy of the database or before the real data is loaded.
   wiping an activity's points (`migrations/0003_wipe_activity.sql`), and
   shirt numbers typed on the phone, kept apart as `typed` for the audit, and
   a change by hand sent twice at once counting once.
-- API: 27 tests over HTTP covering login, permissions, participants and
+- API: 28 tests over HTTP covering login, permissions, participants and
   import from CSV and Excel, the schedule, deleting and resetting contests,
   live control, scanning, team results, the name list, the public
   leaderboard, change notices reaching every open stream, points by hand,
   cancelling a scan, logging out a lost phone, the audit history, and the
-  event summary and its Excel export, opened back with calamine.
+  event summary and its Excel export, opened back with calamine, and the
+  whole event run through the restricted database role of the server.
 - Admin panel: type-checked, and its codec proven against Rust with 14 tests.
 - The server binary, run for real: login, CORS, Brotli compression and the
   protocol guard answer correctly over HTTP.

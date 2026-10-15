@@ -1547,3 +1547,122 @@ async fn the_admin_gets_the_event_in_numbers_and_in_excel(pool: PgPool) {
         StatusCode::FORBIDDEN
     );
 }
+
+// -------------------------------------------------------- least privilege
+
+/// On the server the API logs in as a restricted role [plan 4.15]. The whole
+/// event still runs through it, while writing the points ledger directly is
+/// refused: only the point functions can, and every change lands in it.
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn the_api_runs_the_event_on_a_role_that_cannot_touch_points(pool: PgPool) {
+    let mut suffix = [0u8; 4];
+    getrandom::fill(&mut suffix).unwrap();
+    let role = format!("pm_api_test_{}", pm_core::ids::to_hex(&suffix));
+    sqlx::query("SELECT grant_api_role($1, 'clave-de-prueba-larga')")
+        .bind(&role)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let options = (*pool.connect_options())
+        .clone()
+        .username(&role)
+        .password("clave-de-prueba-larga");
+    let restricted = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .unwrap();
+
+    // Only the first admin is put in by the owner, as `create-admin` does.
+    let hash = pm_core::secret::hash("clave-admin-1").unwrap();
+    sqlx::query(
+        "INSERT INTO app_user (first_name, last_name, username, password_hash, role)
+         VALUES ('Ada', 'Admin', 'admin', $1, 'admin')",
+    )
+    .bind(hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let admin = Client::login(&restricted, "admin", "clave-admin-1").await;
+
+    people(&admin, 3).await;
+    let s1 = stage(&admin, "Etapa 1", Grouping::Individual, None).await;
+    contest(&admin, s1, "Carrera", ContestKind::RankedScan, &[10, 9]).await;
+    let activity = activity_of(&admin, "Carrera").await;
+    admin
+        .post(&format!("/v1/activities/{activity}/start"), &())
+        .await
+        .ok::<ControlResponse>();
+    let first = tap(code_of(&pool, 1).await);
+    let scanned: ScanBatchResponse = admin
+        .post(
+            "/v1/scans",
+            &ScanBatch {
+                scans: vec![first.clone()],
+            },
+        )
+        .await
+        .ok();
+    assert_eq!(scanned.results[0].status, ScanStatus::Ok);
+    let second = id_of(&pool, 2).await;
+    admin
+        .post(
+            &format!("/v1/participants/{second}/points"),
+            &adjustment(3, "Ayudó"),
+        )
+        .await
+        .ok::<PointsAdjusted>();
+    admin
+        .post(
+            "/v1/scans/cancel",
+            &CancelScanRequest {
+                client_scan_id: first.client_scan_id,
+                reason: "Prueba".into(),
+            },
+        )
+        .await
+        .ok::<CancelScanResponse>();
+    admin
+        .post(&format!("/v1/activities/{activity}/reset"), &())
+        .await
+        .ok::<Saved>();
+    admin
+        .post(&format!("/v1/stages/{s1}/delete"), &())
+        .await
+        .ok::<Saved>();
+    assert_eq!(
+        admin.get("/v1/reports/event.xlsx").await.status,
+        StatusCode::OK
+    );
+
+    for sql in [
+        "UPDATE participant_score SET total = 999",
+        "UPDATE point_audit SET points = 999",
+        "DELETE FROM point_audit",
+        "DELETE FROM scan",
+        "INSERT INTO manual_request (client_request_id, participant_id, user_id, delta)
+         VALUES (gen_random_uuid(), 1, 1, 5)",
+        "SELECT _apply_points(1, NULL, NULL, 1, 'add', 5, 'manual', NULL, NULL, NULL, 'x', now())",
+    ] {
+        let refused = sqlx::query(sql).execute(&restricted).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("permission denied"),
+            "{sql}\n-> {refused}"
+        );
+    }
+
+    let problems: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM check_invariants()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(problems, 0, "the ledger and the totals agree");
+
+    // Roles outlive the test database; this one must not.
+    restricted.close().await;
+    for sql in [format!("DROP OWNED BY {role}"), format!("DROP ROLE {role}")] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}

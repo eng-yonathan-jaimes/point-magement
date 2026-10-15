@@ -60,6 +60,15 @@ val buildRustLibrary by tasks.registering(Exec::class) {
         )
     )
 
+    // Keep symbols in the release library: UniFFI reads the bindings out of
+    // them (generateUniffiBindings), and the workspace's `strip = true` would
+    // remove them. Debug info still goes, and the packager strips the rest.
+    environment("CARGO_PROFILE_RELEASE_STRIP", "debuginfo")
+    // Debug and release share the folder; start empty so one never ships
+    // the other's leftover libraries, and rerun when switching between them.
+    doFirst { jniLibsDir.asFile.deleteRecursively() }
+    inputs.property("abis", abis.joinToString())
+    inputs.property("profile", profile)
     inputs.dir(File(ffiCrateDir, "src"))
     inputs.dir(File(repoRoot, "crates/core/src"))
     inputs.file(File(repoRoot, "Cargo.lock"))
@@ -130,6 +139,27 @@ android {
         buildConfigField("int", "CHIP_KEY_VERSION", setting("pm.chipKeyVersion", "1"))
     }
 
+    /**
+     * Release signing, from `apps/android/local.properties` (gitignored):
+     *
+     *   pm.release.storeFile=C:/Users/…/llaves/puntos-release.jks
+     *   pm.release.storePassword=…
+     *   pm.release.keyAlias=puntos
+     *   pm.release.keyPassword=…
+     *
+     * Keep the key file and its passwords safe, and out of the repository:
+     * every later version must be signed with the same key, or phones that
+     * have the app refuse to update it.
+     */
+    signingConfigs {
+        create("release") {
+            setting("pm.release.storeFile", "").takeIf { it.isNotEmpty() }?.let { storeFile = file(it) }
+            storePassword = setting("pm.release.storePassword", "")
+            keyAlias = setting("pm.release.keyAlias", "")
+            keyPassword = setting("pm.release.keyPassword", "")
+        }
+    }
+
     buildTypes {
         debug {
             isMinifyEnabled = false
@@ -137,6 +167,7 @@ android {
             manifestPlaceholders["cleartext"] = "true"
         }
         release {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             manifestPlaceholders["cleartext"] = "false"
             isShrinkResources = true
@@ -218,3 +249,26 @@ dependencies {
 
     testImplementation(libs.junit)
 }
+
+/**
+ * Stops a release that could not work on the day: one pointed at a plain
+ * `http://` server, which release builds refuse to call, or one without the
+ * chip key, which could read no chip. Runs only for release builds.
+ */
+val checkReleaseSettings by tasks.registering {
+    group = "verification"
+    description = "Refuse a release without an HTTPS server and a chip key."
+    doLast {
+        val url = setting("pm.serverUrl", "")
+        require(url.startsWith("https://")) {
+            "pm.serverUrl must be the event's HTTPS address for a release build, not \"$url\"."
+        }
+        require(Regex("[0-9a-fA-F]{64}").matches(setting("pm.chipKey", ""))) {
+            "pm.chipKey must be the server's CHIP_KEY, 64 hex characters."
+        }
+        require(setting("pm.release.storeFile", "").isNotEmpty()) {
+            "pm.release.storeFile is not set; see signingConfigs in app/build.gradle.kts."
+        }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(checkReleaseSettings) }

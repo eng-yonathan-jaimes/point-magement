@@ -1,0 +1,14 @@
+# Kept out of the image builds (deploy/Dockerfile): build output,
+# dependencies, the Android app, and anything secret.
+**/target
+**/node_modules
+**/dist
+**/.vite
+apps/android
+.git
+**/.env
+**/.env.*
+!**/.env.example
+deploy/backups
+*.db
+*.dump
