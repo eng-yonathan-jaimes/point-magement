@@ -564,22 +564,25 @@ impl Scanner {
         Ok(self.outbox().seen_since(&from_hex16(&code)?, since_ms)?)
     }
 
-    /// Queues one tap.
-    /// ("3fa2...c9", Nfc, now) -> "01923a4b-..." (scan id)
+    /// Queues one tap. `phone_clock_ms` is the clock the samples were taken
+    /// with, time since boot; `wall_clock_ms` stands in before the first
+    /// sample and records when the tap was queued.
+    /// ("3fa2...c9", Nfc, since boot, now) -> "01923a4b-..." (scan id)
     pub fn enqueue(
         &self,
         code: String,
         source: ScanSource,
-        phone_now_ms: i64,
+        phone_clock_ms: i64,
+        wall_clock_ms: i64,
     ) -> Result<String, FfiError> {
-        let tapped_at_ms = self.corrected_now(phone_now_ms);
+        let tapped_at_ms = self.corrected_now(phone_clock_ms, wall_clock_ms);
         let scan = ScanRequest {
             client_scan_id: new_client_scan_id(),
             code: from_hex16(&code)?,
             source: source.into(),
             tapped_at_ms,
         };
-        self.outbox().enqueue(&scan, phone_now_ms)?;
+        self.outbox().enqueue(&scan, wall_clock_ms)?;
         Ok(to_uuid_text(&scan.client_scan_id))
     }
 
@@ -614,7 +617,8 @@ impl Scanner {
         })
     }
 
-    /// Refines clock offset.
+    /// Refines clock offset. Pass time since boot for `sent_at_ms` and
+    /// `received_at_ms`, the clock that never jumps (see `pm_core::clock`).
     /// (sent 1000, server 6100, received 1200) -> offset 5000
     pub fn observe_clock(&self, sent_at_ms: i64, server_time_ms: i64, received_at_ms: i64) {
         self.clock_lock().observe(ClockOffset::measure(
@@ -624,10 +628,11 @@ impl Scanner {
         ));
     }
 
-    /// Gives server time.
-    /// phone 2000 -> 7000
-    pub fn corrected_now(&self, phone_now_ms: i64) -> i64 {
-        self.clock_lock().correct(phone_now_ms)
+    /// Gives server time, from time since boot once a sample exists and from
+    /// the wall clock before.
+    /// (since boot 2000, wall now) -> 7000
+    pub fn corrected_now(&self, phone_clock_ms: i64, wall_clock_ms: i64) -> i64 {
+        self.clock_lock().correct_or(phone_clock_ms, wall_clock_ms)
     }
 
     /// Counts pending scans.
@@ -755,7 +760,8 @@ mod tests {
         assert_eq!(read, to_hex(&code));
 
         s.observe_clock(1_000, 6_050, 1_100); // phone 5 s slow
-        s.enqueue(read, ScanSource::Nfc, 2_000).unwrap();
+        s.enqueue(read, ScanSource::Nfc, 2_000, 1_795_000_000_000)
+            .unwrap();
         assert_eq!(s.pending_count().unwrap(), 1);
 
         let body = s.next_batch_body(10).unwrap().unwrap();
@@ -770,7 +776,7 @@ mod tests {
     #[test]
     fn an_answer_clears_the_outbox() {
         let (s, _) = scanner();
-        s.enqueue(to_hex(&[1; 16]), ScanSource::Qr, 10).unwrap();
+        s.enqueue(to_hex(&[1; 16]), ScanSource::Qr, 10, 10).unwrap();
         let body = s.next_batch_body(10).unwrap().unwrap();
         let batch: pm_core::wire::ScanBatch = wire::decode("ScanBatch", &body).unwrap();
 

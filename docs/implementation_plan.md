@@ -168,8 +168,14 @@ server's to well under a second.
   `offset = server_now - phone_now` from the response, correcting for half the
   round-trip time.
 - Every tap is stamped `phone_now + offset`, whether the phone is online or not.
-- The server refuses tap times in the future and tap times earlier than the
-  phone's last successful contact.
+- The server refuses tap times in the future.
+- Phones measure on time since boot (`SystemClock.elapsedRealtime()`), not
+  the wall clock, so a clock changed by hand or by the network cannot move
+  tap times; the kept sample is renewed every few minutes against drift
+  (`crates/core/src/clock.rs`). Bounding taps by the phone's last contact
+  was dropped (2026-10-15): a phone back from an outage asks what is running
+  before it sends its queue, so that bound would push every offline tap to
+  the moment of reconnection and lose their order.
 
 ### Working on a slow connection
 
@@ -460,9 +466,9 @@ Left for later, on purpose:
 - **Least privilege** (section 4, security item): the restricted database
   role is created when the VPS is set up, because roles live outside a
   single database and outside migrations.
-- **Bounding tap times by last contact:** `record_scan` accepts
-  `p_not_before`, but deciding the right value needs the session handling
-  that arrives in Phase 1.
+- **Bounding tap times by last contact:** dropped on 2026-10-15 in favour of
+  stamping taps from time since boot; see section 3, "Clock handling".
+  `record_scan` still accepts `p_not_before`, unused.
 
 - Adopt `schema.sql` with the section 4 changes as the first migration.
 - Replace the domain in `crates/core` with shared request and response types,

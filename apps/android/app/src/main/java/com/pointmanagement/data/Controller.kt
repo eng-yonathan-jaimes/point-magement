@@ -2,6 +2,7 @@ package com.pointmanagement.data
 
 import android.nfc.Tag
 import android.os.Build
+import android.os.SystemClock
 import com.pointmanagement.nfc.Tags
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -348,7 +349,8 @@ class Controller(
         }
 
         // Saved before any network call; nothing after this can lose it.
-        val id = io { scanner.enqueue(code, source, System.currentTimeMillis()) }
+        // Stamped from time since boot, the clock the offset was measured with.
+        val id = io { scanner.enqueue(code, source, SystemClock.elapsedRealtime(), System.currentTimeMillis()) }
         addCard(ScanCard(id, CardStatus.SENDING, known?.name, known?.number))
         sounds.read()
         refreshPending()

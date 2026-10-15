@@ -1,5 +1,6 @@
 package com.pointmanagement.data
 
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.withContext
@@ -19,7 +20,10 @@ private val MSGPACK = "application/msgpack".toMediaType()
 class Reply(
     val code: Int,
     val body: ByteArray,
-    /** Phone clock when the request left and when the answer arrived. */
+    /**
+     * Time since boot when the request left and when the answer arrived: the
+     * clock that never jumps, so a changed phone clock cannot move tap times.
+     */
     val sentAtMs: Long,
     val receivedAtMs: Long,
     /** Server clock from the `x-pm-server-time` header. */
@@ -129,10 +133,10 @@ class Api(private val baseUrl: String) {
             etag?.let { builder.header("if-none-match", it) }
             if (body != null) builder.post(body.toRequestBody(MSGPACK)) else builder.get()
 
-            val sent = System.currentTimeMillis()
+            val sent = SystemClock.elapsedRealtime()
             http.newCall(builder.build()).execute().use { resp ->
                 val bytes = resp.body.bytes()
-                val received = System.currentTimeMillis()
+                val received = SystemClock.elapsedRealtime()
                 if (!resp.isSuccessful && resp.code != 304) {
                     throw ApiException(resp.code, decodeErrorCode(bytes), decodeError(bytes))
                 }
