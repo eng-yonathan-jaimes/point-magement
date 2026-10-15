@@ -474,7 +474,11 @@ Left for later, on purpose:
 
 ### Phase 1: the event can run
 
-**Status: built, 2026-09-23. Not yet run on a phone or with real tags.**
+**Status: built 2026-09-23; running on a real phone (Android 15) since 2026-10-14.
+Not yet tried with real NFC tags.** Added while testing it: live updates on
+every screen (/v1/events), typed shirt numbers kept apart as `typed`,
+fingerprint unlock, and admin screens on the phone (program, leaderboard,
+participants, churches).
 
 - API: every endpoint below, 19 HTTP tests plus the 24 database tests.
 - Admin panel: live control, schedule, participants with import and QR,
@@ -507,6 +511,12 @@ real shirts anyway.
 
 ### Phase 2: complete the brief
 
+**Status: in progress, 2026-10-15.** Done: manual add and remove with reasons
+and voiding a scan, on web and phone, retry-safe (migration 0006); session
+revocation from the Users page; the audit history page, for points and for
+everything else. Left: the Windows installer pointed at the real server,
+which waits for the server to exist.
+
 - Manual add and remove with reasons, from phone and web.
 - Void a mistaken scan.
 - Staff permissions UI and session revocation.
@@ -517,7 +527,7 @@ real shirts anyway.
 
 ### Phase 3: enhancements
 
-- Live leaderboard over server-sent events.
+- ~~Live leaderboard over server-sent events.~~ Done early, for every screen.
 - NTAG 424 DNA, only if cloning turns out to matter.
 - Exports and reports.
 - **Risk:** scope creep close to the event. Freeze features one week before.

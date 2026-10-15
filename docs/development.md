@@ -112,6 +112,22 @@ cd apps/windows && npm install && npm run dev    # same panel in a desktop windo
 The panel talks to `VITE_API_URL`, default `http://localhost:8080`. The
 public leaderboard is at `#/tablero` and needs no login.
 
+### The Windows installer
+
+The installed app has no address bar to say where the server is, so the
+address is fixed when it is built:
+
+```sh
+cd apps/windows
+VITE_API_URL=https://puntos.example.org npx tauri build
+```
+
+This writes an MSI and a setup `.exe` under `target/release/bundle/`. The
+app's content security policy allows any `https:` server and
+`http://localhost:8080`; a plain-`http` test server elsewhere, such as a
+PC on the local network, must be added to `connect-src` for that build
+with `--config`, rather than loosening the committed policy.
+
 `npm run build` type-checks, runs the codec test, then builds. The codec test
 decodes real messages that Rust encoded (`src/wire-fixtures.json`) and must
 re-encode them byte for byte. After changing a wire type, regenerate them:
@@ -158,18 +174,20 @@ character, which in a Spanish-language app is most files.
 
 ## What is verified
 
-- Core and phone layer: 47 tests, including a 50-byte budget for one scan,
+- Core and phone layer: 49 tests, including a 50-byte budget for one scan,
   chip tamper detection, outbox durability, the offline name list and the
   phone's admin-screen codecs.
-- Database rules: 26 tests against PostgreSQL 18, including late-scan
+- Database rules: 27 tests against PostgreSQL 18, including late-scan
   re-ranking, the ranking freeze, concurrent retries, ten phones at once,
   wiping an activity's points (`migrations/0003_wipe_activity.sql`), and
-  shirt numbers typed on the phone, kept apart as `typed` for the audit.
-- API: 21 tests over HTTP covering login, permissions, participants and
+  shirt numbers typed on the phone, kept apart as `typed` for the audit, and
+  a change by hand sent twice at once counting once.
+- API: 26 tests over HTTP covering login, permissions, participants and
   import from CSV and Excel, the schedule, deleting and resetting contests,
   live control, scanning, team results, the name list, the public
-  leaderboard, and change notices reaching every open stream.
-- Admin panel: type-checked, and its codec proven against Rust with 12 tests.
+  leaderboard, change notices reaching every open stream, points by hand,
+  cancelling a scan, logging out a lost phone and the audit history.
+- Admin panel: type-checked, and its codec proven against Rust with 14 tests.
 - The server binary, run for real: login, CORS, Brotli compression and the
   protocol guard answer correctly over HTTP.
 - Everything is clippy-clean and formatted; the APK builds.
