@@ -182,11 +182,12 @@ character, which in a Spanish-language app is most files.
   wiping an activity's points (`migrations/0003_wipe_activity.sql`), and
   shirt numbers typed on the phone, kept apart as `typed` for the audit, and
   a change by hand sent twice at once counting once.
-- API: 26 tests over HTTP covering login, permissions, participants and
+- API: 27 tests over HTTP covering login, permissions, participants and
   import from CSV and Excel, the schedule, deleting and resetting contests,
   live control, scanning, team results, the name list, the public
   leaderboard, change notices reaching every open stream, points by hand,
-  cancelling a scan, logging out a lost phone and the audit history.
+  cancelling a scan, logging out a lost phone, the audit history, and the
+  event summary and its Excel export, opened back with calamine.
 - Admin panel: type-checked, and its codec proven against Rust with 14 tests.
 - The server binary, run for real: login, CORS, Brotli compression and the
   protocol guard answer correctly over HTTP.

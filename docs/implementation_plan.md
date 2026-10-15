@@ -527,6 +527,13 @@ which waits for the server to exist.
 
 ### Phase 3: enhancements
 
+**Status: 2026-10-15.** Done: the live leaderboard (early, for every screen) and
+exports and reports: a "Reportes" page with the event in numbers and the
+churches ranked, and the whole event as one Excel workbook (standings,
+churches, activities, results per activity, every change of points).
+NTAG 424 DNA left out on purpose: cloning has not turned out to matter, and
+the QR fallback can be copied by any photo anyway (section 3, "Chip scheme").
+
 - ~~Live leaderboard over server-sent events.~~ Done early, for every screen.
 - NTAG 424 DNA, only if cloning turns out to matter.
 - Exports and reports.

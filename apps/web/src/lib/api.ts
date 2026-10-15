@@ -125,6 +125,20 @@ export async function get<T>(type: WireType, path: string): Promise<T> {
 }
 
 /**
+ * Downloads a file from the API and hands it to the browser to save, with
+ * the login header a plain link could not send.
+ * ("/v1/reports/event.xlsx", "evento.xlsx") -> evento.xlsx saved
+ */
+export async function download(path: string, fileName: string): Promise<void> {
+  const blob = await (await request("GET", path)).blob();
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = fileName;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+}
+
+/**
  * Fetches object list.
  * ("Church", "/v1/churches") -> [{ id: 5, name: "Central" }]
  */

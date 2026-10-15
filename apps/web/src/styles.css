@@ -160,7 +160,8 @@ tr.inactive td { color: var(--muted); }
 
 @media print {
   body { background: white; color: black; }
-  .topbar, .no-print, .page > section > :not(.overlay) { display: none !important; }
+  /* With a QR code open, print only it; otherwise print the page itself. */
+  .topbar, .no-print, .page > section:has(> .overlay) > :not(.overlay) { display: none !important; }
   .overlay { position: static; background: none; }
   .printable { border: none; background: white; color: black; }
 }

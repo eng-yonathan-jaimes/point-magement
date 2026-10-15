@@ -825,6 +825,36 @@ pub struct PointFeedEntry {
     pub entry: PointEntry,
 }
 
+// ================================================================= reports
+
+/// A church's standing: everyone active from it, added up.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChurchStanding {
+    /// "Sin iglesia" gathers participants with none.
+    pub name: String,
+    pub participants: i32,
+    pub total: i32,
+    /// Its highest scorer, "#12 Ana Gómez".
+    pub best: Option<String>,
+    pub best_total: i32,
+}
+
+/// The event in numbers, for the reports page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventSummary {
+    /// Active participants.
+    pub participants: i32,
+    /// Points everyone active holds now.
+    pub points: i32,
+    pub activities_done: i32,
+    pub activities_total: i32,
+    /// Scans that stand (not cancelled).
+    pub scans: i32,
+    pub team_results: i32,
+    /// Highest total first.
+    pub churches: Vec<ChurchStanding>,
+}
+
 // ================================================================ generic
 
 /// Id of something just created.
@@ -1168,6 +1198,8 @@ mod tests {
             SessionInfo,
             AuditEntry,
             PointFeedEntry,
+            ChurchStanding,
+            EventSummary,
             Saved,
             ErrorBody,
         );

@@ -11,6 +11,7 @@ mod import;
 mod leaderboard;
 mod participants;
 mod points;
+mod reports;
 mod roster;
 mod scans;
 mod schedule;
@@ -80,6 +81,8 @@ pub fn router() -> Router<AppState> {
         .route("/sessions/{id}/revoke", post(sessions::revoke))
         .route("/audit", get(audit::log))
         .route("/audit/points", get(audit::points))
+        .route("/reports/summary", get(reports::summary))
+        .route("/reports/event.xlsx", get(reports::workbook))
         .route("/leaderboard", get(leaderboard::get))
         .route("/events", get(events::stream))
         .route_layer(axum::middleware::from_fn(protocol_guard));

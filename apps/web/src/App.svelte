@@ -10,6 +10,7 @@
   import Live from "./pages/Live.svelte";
   import Login from "./pages/Login.svelte";
   import Participants from "./pages/Participants.svelte";
+  import Reports from "./pages/Reports.svelte";
   import Schedule from "./pages/Schedule.svelte";
   import Users from "./pages/Users.svelte";
 
@@ -29,6 +30,7 @@
       { path: routes.churches, label: "Iglesias", show: can(Permission.RegisterParticipants) },
       { path: routes.users, label: "Usuarios", show: isAdmin() },
       { path: routes.history, label: "Historial", show: isAdmin() },
+      { path: routes.reports, label: "Reportes", show: isAdmin() },
       { path: routes.leaderboard, label: "Tabla pública", show: true },
     ].filter((l) => l.show),
   );
@@ -65,6 +67,8 @@
       <Users />
     {:else if router.path === routes.history && isAdmin()}
       <History />
+    {:else if router.path === routes.reports && isAdmin()}
+      <Reports />
     {:else}
       <Live />
     {/if}

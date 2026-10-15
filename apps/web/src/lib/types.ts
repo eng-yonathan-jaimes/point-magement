@@ -308,6 +308,24 @@ export interface PointFeedEntry {
   entry: PointEntry;
 }
 
+export interface ChurchStanding {
+  name: string;
+  participants: number;
+  total: number;
+  best: string | null;
+  best_total: number;
+}
+
+export interface EventSummary {
+  participants: number;
+  points: number;
+  activities_done: number;
+  activities_total: number;
+  scans: number;
+  team_results: number;
+  churches: ChurchStanding[];
+}
+
 export interface Saved {
   id: number;
 }

@@ -10,7 +10,7 @@ use pm_core::ids::{from_hex16, new_client_scan_id};
 use pm_core::wire::{
     self, ActivityKind, ActivityStatus, AuditEntry, AwardStatus, CancelScanRequest,
     CancelScanResponse, CancelStatus, Church, ChurchInput, ContestInput, ContestKind,
-    ControlResponse, ControlStatus, EntrySource, ErrorBody, Grouping, ImportRequest,
+    ControlResponse, ControlStatus, EntrySource, ErrorBody, EventSummary, Grouping, ImportRequest,
     ImportResponse, Leaderboard, LoginRequest, LoginResponse, Me, Participant, ParticipantInput,
     Permission, PointFeedEntry, PointHistory, PointsAdjusted, PointsAdjustment, Role,
     RosterResponse, RunState, Saved, ScanBatch, ScanBatchResponse, ScanRequest, ScanStatus,
@@ -1422,5 +1422,128 @@ async fn the_admin_sees_what_happened_in_words(pool: PgPool) {
     assert_eq!(
         (feed[0].entry.delta, feed[0].entry.reason.as_deref()),
         (5, Some("Ayudó a recoger"))
+    );
+}
+
+// ----------------------------------------------------------------- reports
+
+/// The organisers get the event in numbers with a church ranking, and the
+/// whole event as one Excel workbook. Only the admin may.
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn the_admin_gets_the_event_in_numbers_and_in_excel(pool: PgPool) {
+    use calamine::Reader as _;
+
+    let admin = admin(&pool).await;
+    let central: Saved = admin
+        .post(
+            "/v1/churches",
+            &ChurchInput {
+                name: "Central".into(),
+                address: None,
+            },
+        )
+        .await
+        .ok();
+    for (first, church) in [
+        ("Ana", Some(central.id)),
+        ("Luis", Some(central.id)),
+        ("Eva", None),
+    ] {
+        let input = ParticipantInput {
+            church_id: church,
+            ..person(first, "Prueba")
+        };
+        admin.post("/v1/participants", &input).await.ok::<Saved>();
+    }
+    let s1 = stage(&admin, "Etapa 1", Grouping::Individual, None).await;
+    contest(&admin, s1, "Carrera", ContestKind::RankedScan, &[10, 9]).await;
+    let activity = activity_of(&admin, "Carrera").await;
+    admin
+        .post(&format!("/v1/activities/{activity}/start"), &())
+        .await
+        .ok::<ControlResponse>();
+    admin
+        .post(
+            "/v1/scans",
+            &ScanBatch {
+                scans: vec![tap(code_of(&pool, 1).await)],
+            },
+        )
+        .await
+        .ok::<ScanBatchResponse>();
+    let eva = id_of(&pool, 3).await;
+    admin
+        .post(
+            &format!("/v1/participants/{eva}/points"),
+            &adjustment(4, "Ayudó"),
+        )
+        .await
+        .ok::<PointsAdjusted>();
+
+    let summary: EventSummary = admin.get("/v1/reports/summary").await.ok();
+    assert_eq!(
+        (summary.participants, summary.points, summary.scans),
+        (3, 14, 1)
+    );
+    let central = &summary.churches[0];
+    assert_eq!(
+        (central.name.as_str(), central.participants, central.total),
+        ("Central", 2, 10)
+    );
+    assert_eq!(central.best.as_deref(), Some("#1 Ana Prueba"));
+    assert_eq!(
+        (summary.churches[1].name.as_str(), summary.churches[1].total),
+        ("Sin iglesia", 4)
+    );
+
+    let reply = admin.get("/v1/reports/event.xlsx").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        reply.headers[header::CONTENT_TYPE],
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    let mut book: calamine::Xlsx<_> =
+        calamine::open_workbook_from_rs(std::io::Cursor::new(reply.body)).unwrap();
+    assert_eq!(
+        book.sheet_names(),
+        [
+            "Clasificación",
+            "Iglesias",
+            "Actividades",
+            "Resultados",
+            "Movimientos"
+        ]
+    );
+    let text = |range: &calamine::Range<calamine::Data>, row: usize, col: usize| {
+        range
+            .get((row, col))
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    };
+    let standings = book.worksheet_range("Clasificación").unwrap();
+    assert_eq!(
+        (
+            text(&standings, 1, 0),
+            text(&standings, 1, 2),
+            text(&standings, 1, 6)
+        ),
+        ("1".to_owned(), "Ana".to_owned(), "10".to_owned()),
+        "first place, first name, total"
+    );
+    let results = book.worksheet_range("Resultados").unwrap();
+    assert_eq!(text(&results, 1, 3), "Ana Prueba");
+    assert_eq!(text(&results, 1, 6), "10");
+    let ledger = book.worksheet_range("Movimientos").unwrap();
+    assert_eq!(ledger.height(), 3, "a header and two changes of points");
+    assert_eq!(text(&ledger, 2, 6), "A mano");
+
+    admin
+        .post("/v1/users", &staff_input("sin_admin", vec![]))
+        .await
+        .ok::<Saved>();
+    let staff = Client::login(&pool, "sin_admin", "clave-staff-1").await;
+    assert_eq!(
+        staff.get("/v1/reports/event.xlsx").await.status,
+        StatusCode::FORBIDDEN
     );
 }

@@ -11,6 +11,7 @@ export const routes = {
   churches: "/iglesias",
   users: "/usuarios",
   history: "/historial",
+  reports: "/reportes",
 } as const;
 
 export type Route = (typeof routes)[keyof typeof routes];

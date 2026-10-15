@@ -43,6 +43,8 @@
   "SessionInfo": ["id", "device", "created_ms", "last_seen_ms", "current"],
   "AuditEntry": ["id", "at_ms", "by", "what"],
   "PointFeedEntry": ["id", "participant_id", "participant", "entry:PointEntry"],
+  "ChurchStanding": ["name", "participants", "total", "best", "best_total"],
+  "EventSummary": ["participants", "points", "activities_done", "activities_total", "scans", "team_results", "churches:ChurchStanding*"],
   "Saved": ["id"],
   "ErrorBody": ["code", "message"]
 }
