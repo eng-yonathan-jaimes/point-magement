@@ -3,6 +3,8 @@
   import { onChange } from "../lib/live";
   import { get, getList, post } from "../lib/api";
   import { intOrNull } from "../lib/format";
+  import Modal from "../lib/Modal.svelte";
+  import PointsHistory from "../lib/PointsHistory.svelte";
   import { can } from "../lib/session.svelte";
   import {
     Permission,
@@ -181,6 +183,9 @@
 
   let tag = $state<{ tag: TagResponse; image: string } | null>(null);
 
+  /** The participant whose points history is open. */
+  let historyOf = $state<Participant | null>(null);
+
   /**
    * Shows participant QR.
    * Participant 17 -> QR image dialog
@@ -300,6 +305,7 @@
               <td>{p.church_id ? (churchName.get(p.church_id) ?? "") : ""}</td>
               <td class="num">{p.total}</td>
               <td class="row">
+                <button class="ghost" onclick={() => (historyOf = p)}>Puntos</button>
                 {#if canEdit}
                   <button class="ghost" onclick={() => edit(p)}>Editar</button>
                   <button class="ghost" onclick={() => showQr(p)}>QR</button>
@@ -311,6 +317,12 @@
       </table>
     </div>
   </div>
+
+  {#if historyOf}
+    <Modal onclose={() => (historyOf = null)}>
+      <PointsHistory person={historyOf} onclose={() => (historyOf = null)} />
+    </Modal>
+  {/if}
 
   {#if tag}
     <div class="overlay">

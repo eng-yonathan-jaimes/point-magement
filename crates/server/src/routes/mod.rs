@@ -9,6 +9,7 @@ mod churches;
 mod import;
 mod leaderboard;
 mod participants;
+mod points;
 mod roster;
 mod scans;
 mod schedule;
@@ -42,6 +43,7 @@ pub fn router() -> Router<AppState> {
         .route("/activities/{id}/end", post(activity::end))
         .route("/activities/{id}/reset", post(activity::reset))
         .route("/scans", post(scans::record))
+        .route("/scans/cancel", post(points::cancel))
         .route("/teams/board", get(teams::board))
         .route("/team-awards", post(teams::award))
         .route("/roster", get(roster::roster))
@@ -55,6 +57,8 @@ pub fn router() -> Router<AppState> {
         )
         .route("/participants/{id}", post(participants::update))
         .route("/participants/{id}/tag", get(participants::tag))
+        .route("/participants/{id}/history", get(points::history))
+        .route("/participants/{id}/points", post(points::adjust))
         .route(
             "/participants/by-number/{number}/tag",
             get(participants::tag_by_number),

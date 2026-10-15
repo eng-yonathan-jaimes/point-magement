@@ -100,6 +100,7 @@ fun HomeScreen(state: AppState, controller: Controller, nfcPresent: Boolean, nfc
     val activity = state.activity
     val canControl = state.can(PermissionView.MANAGE_SCHEDULE)
     val canRegister = state.can(PermissionView.REGISTER_PARTICIPANTS)
+    val canManual = state.can(PermissionView.MANUAL_POINTS)
 
     // Each person sees the sections their permissions allow; the server
     // checks the same permissions on every call anyway.
@@ -107,10 +108,8 @@ fun HomeScreen(state: AppState, controller: Controller, nfcPresent: Boolean, nfc
         add(Tab.SCAN)
         if (canControl) add(Tab.LIVE)
         add(Tab.BOARD)
-        if (canRegister) {
-            add(Tab.PEOPLE)
-            add(Tab.CHURCHES)
-        }
+        if (canRegister || canManual) add(Tab.PEOPLE)
+        if (canRegister) add(Tab.CHURCHES)
     }
     val tab = state.tab.takeIf { it in tabs } ?: Tab.SCAN
 
@@ -146,7 +145,7 @@ fun HomeScreen(state: AppState, controller: Controller, nfcPresent: Boolean, nfc
                 }
                 Tab.LIVE -> LiveScreen(controller, canControl)
                 Tab.BOARD -> BoardScreen(controller)
-                Tab.PEOPLE -> PeopleScreen(controller)
+                Tab.PEOPLE -> PeopleScreen(controller, canRegister, canManual)
                 Tab.CHURCHES -> ChurchesScreen(controller)
             }
         }
@@ -324,6 +323,13 @@ private val inputs = listOf(Input.CHIP to "Chip", Input.QR to "Código QR", Inpu
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ScanPane(state: AppState, controller: Controller, nfcPresent: Boolean, nfcEnabled: () -> Boolean) {
+    // Undoing a scan takes points away, so it needs the manual-points permission [decision 4].
+    val canCancel = state.can(PermissionView.MANUAL_POINTS)
+    var cancelAsk by remember { mutableStateOf<ScanCard?>(null) }
+    val cancelFor = { card: ScanCard ->
+        if (canCancel && card.status == CardStatus.OK) ({ cancelAsk = card }) else null
+    }
+
     Column(Modifier.fillMaxSize()) {
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
             inputs.forEachIndexed { i, (input, label) ->
@@ -339,7 +345,7 @@ private fun ScanPane(state: AppState, controller: Controller, nfcPresent: Boolea
                 Modifier.fillMaxSize().padding(horizontal = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(state.cards, key = { it.id }) { ResultCard(it) }
+                items(state.cards, key = { it.id }) { ResultCard(it, onCancel = cancelFor(it)) }
             }
         }
         when (state.input) {
@@ -364,8 +370,23 @@ private fun ScanPane(state: AppState, controller: Controller, nfcPresent: Boolea
                 results()
             }
             // The keypad needs the room, so only the latest result shows, above it.
-            Input.TYPED -> TypedEntry(controller, latest = state.cards.firstOrNull())
+            Input.TYPED -> TypedEntry(controller, latest = state.cards.firstOrNull(), onCancel = cancelFor)
         }
+    }
+
+    cancelAsk?.let { card ->
+        ReasonDialog(
+            title = "¿Anular este registro?",
+            message = "${cardTitle(card)} perderá los ${card.points ?: 0} puntos de este registro. " +
+                "Los puestos de los demás no cambian, y no se podrá volver a registrar en esta actividad.",
+            confirm = "Anular",
+            suggestions = CancelReasons,
+            onConfirm = { reason ->
+                cancelAsk = null
+                controller.cancelCard(card, reason)
+            },
+            onDismiss = { cancelAsk = null },
+        )
     }
 }
 
@@ -390,7 +411,7 @@ private const val BACKSPACE = "⌫"
  * typed "17" -> Ana found, record button
  */
 @Composable
-private fun TypedEntry(controller: Controller, latest: ScanCard?) {
+private fun TypedEntry(controller: Controller, latest: ScanCard?, onCancel: (ScanCard) -> (() -> Unit)?) {
     var text by remember { mutableStateOf("") }
     // The last lookup's answer, with the number it answers for: null while
     // a lookup for what is on screen has not come back yet.
@@ -433,7 +454,7 @@ private fun TypedEntry(controller: Controller, latest: ScanCard?) {
         val keyHeight = ((maxHeight - fixed) / 4).coerceIn(44.dp, 76.dp)
 
         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(Gap, Alignment.Bottom)) {
-            LastResult(latest)
+            LastResult(latest, onCancel = latest?.let(onCancel))
 
             Box(
                 Modifier
@@ -509,34 +530,37 @@ private fun TypedEntry(controller: Controller, latest: ScanCard?) {
  * ScanCard(Ana, OK) -> big result card
  */
 @Composable
-private fun LastResult(card: ScanCard?) {
+private fun LastResult(card: ScanCard?, onCancel: (() -> Unit)? = null) {
     val color = card?.let { cardLabel(it).second } ?: Muted
-    Column(
+    Row(
         Modifier
             .fillMaxWidth()
             .height(LastResultHeight)
             .border(1.5.dp, color, RoundedCornerShape(12.dp))
-            .padding(horizontal = 12.dp),
-        verticalArrangement = Arrangement.Center,
+            .padding(start = 12.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         if (card == null) {
             Text("Aquí aparece el último registro", color = Muted)
-            return@Column
+            return@Row
         }
-        Text(
-            cardTitle(card),
-            fontSize = 17.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        val (label, _) = cardLabel(card)
-        val detail = if (card.status == CardStatus.OK && card.total != null) {
-            label + " · total ${card.total}" + (card.position?.let { " · puesto $it" } ?: "")
-        } else {
-            label
+        Column(Modifier.weight(1f)) {
+            Text(
+                cardTitle(card),
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val (label, _) = cardLabel(card)
+            val detail = if (card.status == CardStatus.OK && card.total != null) {
+                label + " · total ${card.total}" + (card.position?.let { " · puesto $it" } ?: "")
+            } else {
+                label
+            }
+            Text(detail, color = color, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Text(detail, color = color, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        onCancel?.let { TextButton(onClick = it) { Text("Anular") } }
     }
 }
 
@@ -558,6 +582,7 @@ private fun cardLabel(card: ScanCard): Pair<String, Color> = when (card.status) 
     CardStatus.UNKNOWN_CODE -> "Participante desconocido" to Bad
     CardStatus.NO_ACTIVITY -> "No había actividad en curso" to Bad
     CardStatus.BAD_TAG -> "No se pudo leer" to Bad
+    CardStatus.CANCELLED -> "Anulado · se quitaron ${card.points ?: 0} puntos" to Muted
 }
 
 /**
@@ -565,23 +590,26 @@ private fun cardLabel(card: ScanCard): Pair<String, Color> = when (card.status) 
  * ScanCard(Ana, OK) -> green card "Ana +10"
  */
 @Composable
-private fun ResultCard(card: ScanCard) {
+private fun ResultCard(card: ScanCard, onCancel: (() -> Unit)? = null) {
     val (label, color) = cardLabel(card)
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                cardTitle(card),
-                fontWeight = FontWeight.SemiBold,
-                fontSize = 18.sp,
-            )
-            Text(label, color = color, fontWeight = FontWeight.SemiBold)
-            if (card.status == CardStatus.OK && card.total != null) {
-                val place = card.position?.let { " · puesto $it" } ?: ""
-                Text("Tenía ${card.previous ?: 0} · ahora ${card.total}$place")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).padding(14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    cardTitle(card),
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 18.sp,
+                )
+                Text(label, color = color, fontWeight = FontWeight.SemiBold)
+                if (card.status == CardStatus.OK && card.total != null) {
+                    val place = card.position?.let { " · puesto $it" } ?: ""
+                    Text("Tenía ${card.previous ?: 0} · ahora ${card.total}$place")
+                }
             }
+            onCancel?.let { TextButton(onClick = it, modifier = Modifier.padding(end = 4.dp)) { Text("Anular") } }
         }
     }
 }

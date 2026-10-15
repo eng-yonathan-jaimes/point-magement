@@ -512,6 +512,37 @@ async fn concurrent_copies_of_one_scan_count_once(pool: PgPool) {
     assert_invariants(&pool).await;
 }
 
+/// The same change by hand sent many times at once, as a double tap and a
+/// retry can, adds its points once and every copy gets the same answer.
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn concurrent_copies_of_one_change_by_hand_count_once(pool: PgPool) {
+    let w = world(&pool, 1).await;
+
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..12 {
+        let pool = pool.clone();
+        let admin = w.admin;
+        set.spawn(async move {
+            sqlx::query_as::<_, (i32, i32)>(
+                "SELECT applied, new_total FROM adjust_points_once(
+                     $1::uuid,
+                     (SELECT id FROM participant WHERE participant_number = 1),
+                     $2, 7, 'Ayudó a recoger')",
+            )
+            .bind(uuid(5))
+            .bind(admin)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        });
+    }
+    while let Some(answer) = set.join_next().await {
+        assert_eq!(answer.unwrap(), (7, 7), "every copy sees the one result");
+    }
+    assert_eq!(total(&pool, 1).await, 7);
+    assert_invariants(&pool).await;
+}
+
 // ------------------------------------------------------- when taps count
 
 #[sqlx::test(migrator = "MIGRATIONS")]

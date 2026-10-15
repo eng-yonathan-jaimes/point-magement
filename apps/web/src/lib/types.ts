@@ -235,6 +235,57 @@ export interface Leaderboard {
   participants: number;
 }
 
+export const EntrySource = { Nfc: 0, Qr: 1, Typed: 2, Manual: 3, System: 4 } as const;
+export type EntrySource = (typeof EntrySource)[keyof typeof EntrySource];
+
+export const CancelStatus = { Ok: 0, AlreadyCancelled: 1 } as const;
+export type CancelStatus = (typeof CancelStatus)[keyof typeof CancelStatus];
+
+export interface PointEntry {
+  at_ms: number;
+  /** Positive when points were added, negative when removed. */
+  delta: number;
+  /** What was asked, when a removal stopped at zero. */
+  requested: number | null;
+  total_after: number;
+  source: EntrySource;
+  activity: string | null;
+  position: number | null;
+  by: string;
+  reason: string | null;
+  /** The scan this row recorded, while it can still be cancelled. */
+  cancel_scan: Uint8Array | null;
+  cancelled: boolean;
+}
+
+export interface PointHistory {
+  total: number;
+  entries: PointEntry[];
+}
+
+export interface PointsAdjustment {
+  client_request_id: Uint8Array;
+  delta: number;
+  reason: string;
+}
+
+export interface PointsAdjusted {
+  requested: number;
+  applied: number;
+  new_total: number;
+}
+
+export interface CancelScanRequest {
+  client_scan_id: Uint8Array;
+  reason: string;
+}
+
+export interface CancelScanResponse {
+  status: CancelStatus;
+  removed: number;
+  new_total: number;
+}
+
 export interface Saved {
   id: number;
 }

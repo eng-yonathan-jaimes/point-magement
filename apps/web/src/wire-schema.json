@@ -34,6 +34,12 @@
   "UserInput": ["username", "first_name", "last_name", "role", "active", "permissions", "password", "access_code", "team_ids"],
   "LeaderRow": ["rank", "number", "name", "total", "won", "lost"],
   "Leaderboard": ["rows:LeaderRow*", "participants"],
+  "PointEntry": ["at_ms", "delta", "requested", "total_after", "source", "activity", "position", "by", "reason", "cancel_scan:bytes", "cancelled"],
+  "PointHistory": ["total", "entries:PointEntry*"],
+  "PointsAdjustment": ["client_request_id:bytes", "delta", "reason"],
+  "PointsAdjusted": ["requested", "applied", "new_total"],
+  "CancelScanRequest": ["client_scan_id:bytes", "reason"],
+  "CancelScanResponse": ["status", "removed", "new_total"],
   "Saved": ["id"],
   "ErrorBody": ["code", "message"]
 }

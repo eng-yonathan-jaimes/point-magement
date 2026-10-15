@@ -689,6 +689,107 @@ pub struct Leaderboard {
     pub participants: i32,
 }
 
+// ========================================================= points by hand
+
+wire_enum!(
+    /// Where a row of the points ledger came from.
+    EntrySource {
+        Nfc = 0,
+        Qr = 1,
+        Typed = 2,
+        /// Added or removed by hand, including a cancelled scan's removal.
+        Manual = 3,
+        /// Automatic corrections, such as re-ranking after a late scan.
+        System = 4,
+    }
+);
+
+impl EntrySource {
+    /// Reads a database source.
+    /// "typed" -> EntrySource::Typed
+    pub fn from_sql(text: &str) -> Result<Self> {
+        Ok(match text {
+            "nfc" => Self::Nfc,
+            "qr" => Self::Qr,
+            "typed" => Self::Typed,
+            "manual" => Self::Manual,
+            "system" => Self::System,
+            other => return Err(Error::Invalid(format!("unknown point source {other:?}"))),
+        })
+    }
+}
+
+/// One row of a participant's points ledger.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointEntry {
+    pub at_ms: i64,
+    /// Positive when points were added, negative when removed.
+    pub delta: i32,
+    /// What was asked, when less was applied: a removal stopped at zero.
+    pub requested: Option<i32>,
+    pub total_after: i32,
+    pub source: EntrySource,
+    pub activity: Option<String>,
+    pub position: Option<i32>,
+    /// Who did it: the staff member who scanned, awarded or adjusted.
+    pub by: String,
+    pub reason: Option<String>,
+    /// The scan this row recorded, while it can still be cancelled.
+    #[serde(with = "opt_bytes16")]
+    pub cancel_scan: Option<[u8; 16]>,
+    /// This row's scan was cancelled later.
+    pub cancelled: bool,
+}
+
+/// A participant's points ledger, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointHistory {
+    pub total: i32,
+    pub entries: Vec<PointEntry>,
+}
+
+/// Points added (positive `delta`) or removed (negative) by hand.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointsAdjustment {
+    /// Minted by the client: a copy of the same request counts once.
+    #[serde(with = "bytes16")]
+    pub client_request_id: [u8; 16],
+    pub delta: i32,
+    pub reason: String,
+}
+
+/// What a change by hand did. `applied` is less than `requested` when a
+/// removal stopped at zero [decision 4].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointsAdjusted {
+    pub requested: i32,
+    pub applied: i32,
+    pub new_total: i32,
+}
+
+/// Cancel a scan recorded by mistake [decision 20].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelScanRequest {
+    #[serde(with = "bytes16")]
+    pub client_scan_id: [u8; 16],
+    pub reason: String,
+}
+
+wire_enum!(
+    CancelStatus {
+        Ok = 0,
+        AlreadyCancelled = 1,
+    }
+);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelScanResponse {
+    pub status: CancelStatus,
+    /// Points taken back from the participant.
+    pub removed: i32,
+    pub new_total: i32,
+}
+
 // ================================================================ generic
 
 /// Id of something just created.
@@ -753,6 +854,29 @@ mod bytes16 {
         }
 
         d.deserialize_bytes(Sixteen)
+    }
+}
+
+/// Serialize `Option<[u8; 16]>` as MessagePack `bin 8`, or nil.
+mod opt_bytes16 {
+    use super::{Deserialize, Deserializer, Serializer};
+
+    /// Writes 16 bytes or nil.
+    /// Some([u8; 16]) -> bin 8, None -> nil
+    #[allow(clippy::ref_option)] // serde's `with` passes `&Option<T>`
+    pub fn serialize<S: Serializer>(value: &Option<[u8; 16]>, s: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(v) => s.serialize_bytes(v),
+            None => s.serialize_none(),
+        }
+    }
+
+    /// Reads 16 bytes or nil.
+    /// nil -> None, bin 8 -> Some([u8; 16])
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 16]>, D::Error> {
+        #[derive(Deserialize)]
+        struct Sixteen(#[serde(with = "super::bytes16")] [u8; 16]);
+        Ok(Option::<Sixteen>::deserialize(d)?.map(|s| s.0))
     }
 }
 
@@ -1000,6 +1124,12 @@ mod tests {
             UserInput,
             LeaderRow,
             Leaderboard,
+            PointEntry,
+            PointHistory,
+            PointsAdjustment,
+            PointsAdjusted,
+            CancelScanRequest,
+            CancelScanResponse,
             Saved,
             ErrorBody,
         );
@@ -1172,6 +1302,40 @@ mod tests {
                         lost: 5,
                     }],
                     participants: 300,
+                },
+            ),
+            fixture(
+                "PointHistory",
+                &PointHistory {
+                    total: 35,
+                    entries: vec![
+                        PointEntry {
+                            at_ms: 1_795_000_090_000,
+                            delta: -5,
+                            requested: Some(10),
+                            total_after: 35,
+                            source: EntrySource::Manual,
+                            activity: None,
+                            position: None,
+                            by: "Ada Admin".into(),
+                            reason: Some("Se salió de la fila".into()),
+                            cancel_scan: None,
+                            cancelled: false,
+                        },
+                        PointEntry {
+                            at_ms: 1_795_000_000_000,
+                            delta: 40,
+                            requested: None,
+                            total_after: 40,
+                            source: EntrySource::Typed,
+                            activity: Some("Carrera de relevos".into()),
+                            position: Some(2),
+                            by: "Luis Pérez".into(),
+                            reason: None,
+                            cancel_scan: Some([9; 16]),
+                            cancelled: false,
+                        },
+                    ],
                 },
             ),
         ]);

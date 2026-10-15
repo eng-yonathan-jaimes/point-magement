@@ -1,19 +1,27 @@
 package com.pointmanagement.data
 
+import uniffi.pm_ffi.CancelResultView
 import uniffi.pm_ffi.ChurchView
 import uniffi.pm_ffi.ControlResultView
 import uniffi.pm_ffi.FfiException
 import uniffi.pm_ffi.LeaderboardView
 import uniffi.pm_ffi.ParticipantView
+import uniffi.pm_ffi.PointHistoryView
+import uniffi.pm_ffi.PointsAdjustedView
 import uniffi.pm_ffi.ProgramStageView
+import uniffi.pm_ffi.decodeCancelScan
 import uniffi.pm_ffi.decodeChurches
 import uniffi.pm_ffi.decodeControl
 import uniffi.pm_ffi.decodeLeaderboard
 import uniffi.pm_ffi.decodeParticipants
+import uniffi.pm_ffi.decodePointHistory
+import uniffi.pm_ffi.decodePointsAdjusted
 import uniffi.pm_ffi.decodeProgram
 import uniffi.pm_ffi.decodeSaved
+import uniffi.pm_ffi.encodeCancelScan
 import uniffi.pm_ffi.encodeChurch
 import uniffi.pm_ffi.encodeParticipant
+import uniffi.pm_ffi.encodePointsAdjustment
 import java.io.IOException
 import java.net.URLEncoder
 
@@ -92,6 +100,30 @@ class Admin(private val api: Api, private val sessionGone: () -> Unit) {
         val body = encodeChurch(name.trim(), address?.trim()?.ifEmpty { null })
         return decodeSaved(api.post(if (id == null) "/v1/churches" else "/v1/churches/$id", body).body)
     }
+
+    /**
+     * Loads a participant's points ledger.
+     * 17 -> PointHistoryView(total = 35, entries = [..])
+     */
+    suspend fun history(participantId: Int): PointHistoryView =
+        decodePointHistory(api.get("/v1/participants/$participantId/history").body)
+
+    /**
+     * Adds (positive) or removes (negative) points by hand. Reuse [requestId]
+     * when retrying the same change: the server counts it once.
+     * (17, "9f3c…", -10, "Se salió") -> PointsAdjustedView(applied = 5, newTotal = 0)
+     */
+    suspend fun adjustPoints(participantId: Int, requestId: String, delta: Int, reason: String): PointsAdjustedView {
+        val body = encodePointsAdjustment(requestId, delta, reason.trim())
+        return decodePointsAdjusted(api.post("/v1/participants/$participantId/points", body).body)
+    }
+
+    /**
+     * Cancels a scan recorded by mistake; [scan] is a ledger row's id or a scan card's.
+     * ("0b7e…", "Camiseta equivocada") -> CancelResultView(removed = 10)
+     */
+    suspend fun cancelScan(scan: String, reason: String): CancelResultView =
+        decodeCancelScan(api.post("/v1/scans/cancel", encodeCancelScan(scan, reason.trim())).body)
 
     /**
      * Runs, returns error.

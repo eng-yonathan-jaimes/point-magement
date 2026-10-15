@@ -52,7 +52,7 @@ enum class Input { CHIP, QR, TYPED }
 /** The sections of the home screen, in the bottom bar. */
 enum class Tab { SCAN, LIVE, BOARD, PEOPLE, CHURCHES }
 
-enum class CardStatus { SENDING, OK, DUPLICATE, LOCAL_DUPLICATE, UNKNOWN_CODE, NO_ACTIVITY, BAD_TAG }
+enum class CardStatus { SENDING, OK, DUPLICATE, LOCAL_DUPLICATE, UNKNOWN_CODE, NO_ACTIVITY, BAD_TAG, CANCELLED }
 
 /** One result card on the scan screen. */
 data class ScanCard(
@@ -375,6 +375,27 @@ class Controller(
      * NumberView(17) -> scan with source TYPED
      */
     fun recordTyped(found: NumberView) = scope.launch { handleCode(found.code, ScanSource.TYPED) }
+
+    /**
+     * Cancels a scan recorded by mistake, from its card [decision 20]. The
+     * card stays, marked as cancelled, so the person scanning sees it took.
+     * (card of #12 with 10 points, "Camiseta equivocada") -> card CANCELLED, 10 removed
+     */
+    fun cancelCard(card: ScanCard, reason: String) = scope.launch {
+        busy(true)
+        val error = admin.attempt {
+            val r = admin.cancelScan(card.id, reason)
+            _state.update { s ->
+                s.copy(
+                    cards = s.cards.map {
+                        if (it.id == card.id) it.copy(status = CardStatus.CANCELLED, points = r.removed, total = r.newTotal) else it
+                    },
+                )
+            }
+        }
+        busy(false)
+        if (error != null) say(error, error = true)
+    }
 
     /**
      * Switches input mode.

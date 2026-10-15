@@ -215,5 +215,57 @@
         }
       ]
     }
+  },
+  {
+    "hex": "9223929bcf000001a1ee57bd90fb0a2303c0c0a94164612041646d696eb453652073616c69c3b3206465206c612066696c61c0c29bcf000001a1ee565e0028c02802b2436172726572612064652072656c65766f7302ab4c7569732050c3a972657ac0c41009090909090909090909090909090909c2",
+    "type": "PointHistory",
+    "value": {
+      "entries": [
+        {
+          "activity": null,
+          "at_ms": 1795000090000,
+          "by": "Ada Admin",
+          "cancel_scan": null,
+          "cancelled": false,
+          "delta": -5,
+          "position": null,
+          "reason": "Se salió de la fila",
+          "requested": 10,
+          "source": 3,
+          "total_after": 35
+        },
+        {
+          "activity": "Carrera de relevos",
+          "at_ms": 1795000000000,
+          "by": "Luis Pérez",
+          "cancel_scan": [
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9
+          ],
+          "cancelled": false,
+          "delta": 40,
+          "position": 2,
+          "reason": null,
+          "requested": null,
+          "source": 2,
+          "total_after": 40
+        }
+      ],
+      "total": 35
+    }
   }
 ]

@@ -8,12 +8,13 @@ use http_body_util::BodyExt;
 use pm_core::chip::{ChipKey, Keyring};
 use pm_core::ids::{from_hex16, new_client_scan_id};
 use pm_core::wire::{
-    self, ActivityKind, ActivityStatus, AwardStatus, Church, ChurchInput, ContestInput,
-    ContestKind, ControlResponse, ControlStatus, ErrorBody, Grouping, ImportRequest,
-    ImportResponse, Leaderboard, LoginRequest, LoginResponse, Me, Participant, ParticipantInput,
-    Permission, Role, RosterResponse, RunState, Saved, ScanBatch, ScanBatchResponse, ScanRequest,
-    ScanStatus, Schedule, Source, StageInput, TagResponse, TeamAwardRequest, TeamAwardResponse,
-    TeamBoard, User, UserInput,
+    self, ActivityKind, ActivityStatus, AwardStatus, CancelScanRequest, CancelScanResponse,
+    CancelStatus, Church, ChurchInput, ContestInput, ContestKind, ControlResponse, ControlStatus,
+    EntrySource, ErrorBody, Grouping, ImportRequest, ImportResponse, Leaderboard, LoginRequest,
+    LoginResponse, Me, Participant, ParticipantInput, Permission, PointHistory, PointsAdjusted,
+    PointsAdjustment, Role, RosterResponse, RunState, Saved, ScanBatch, ScanBatchResponse,
+    ScanRequest, ScanStatus, Schedule, Source, StageInput, TagResponse, TeamAwardRequest,
+    TeamAwardResponse, TeamBoard, User, UserInput,
 };
 use pm_server::{AppState, app};
 use serde::Serialize;
@@ -1143,5 +1144,190 @@ async fn changes_reach_every_open_stream(pool: PgPool) {
         public.next().await,
         change("scores"),
         "churches and participants are not for anonymous eyes"
+    );
+}
+
+// --------------------------------------------------------- points by hand
+
+async fn id_of(pool: &PgPool, number: i32) -> i32 {
+    sqlx::query_scalar("SELECT id FROM participant WHERE participant_number = $1")
+        .bind(number)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn adjustment(delta: i32, reason: &str) -> PointsAdjustment {
+    PointsAdjustment {
+        client_request_id: new_client_scan_id(),
+        delta,
+        reason: reason.into(),
+    }
+}
+
+/// Points by hand need a reason, stop at zero and say what was really
+/// taken, and the same request sent twice counts once [decision 4].
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn points_by_hand_need_a_reason_stop_at_zero_and_count_once(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 1).await;
+    let id = id_of(&pool, 1).await;
+    let path = format!("/v1/participants/{id}/points");
+
+    let add = adjustment(5, "Ayudó a recoger");
+    let first: PointsAdjusted = admin.post(&path, &add).await.ok();
+    let again: PointsAdjusted = admin.post(&path, &add).await.ok();
+    assert_eq!((first.applied, first.new_total), (5, 5));
+    assert_eq!(again, first, "a double tap counts once");
+
+    let removed: PointsAdjusted = admin
+        .post(&path, &adjustment(-8, "Se salió de la fila"))
+        .await
+        .ok();
+    assert_eq!(
+        (removed.requested, removed.applied, removed.new_total),
+        (8, 5, 0),
+        "Tenía 5; se quitaron 5 y quedó en 0"
+    );
+
+    for refused in [adjustment(3, "   "), adjustment(0, "Nada")] {
+        assert_eq!(
+            admin.post(&path, &refused).await.status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    let history: PointHistory = admin
+        .get(&format!("/v1/participants/{id}/history"))
+        .await
+        .ok();
+    assert_eq!(history.total, 0);
+    let rows: Vec<_> = history
+        .entries
+        .iter()
+        .map(|e| (e.delta, e.requested, e.source, e.reason.as_deref()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                -5,
+                Some(8),
+                EntrySource::Manual,
+                Some("Se salió de la fila")
+            ),
+            (5, None, EntrySource::Manual, Some("Ayudó a recoger")),
+        ],
+        "newest first, with the capped removal's request"
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn only_the_manual_points_permission_changes_points_by_hand(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 1).await;
+    let id = id_of(&pool, 1).await;
+    admin
+        .post("/v1/users", &staff_input("sin_manual", vec![]))
+        .await
+        .ok::<Saved>();
+    let staff = Client::login(&pool, "sin_manual", "clave-staff-1").await;
+
+    let points = staff
+        .post(
+            &format!("/v1/participants/{id}/points"),
+            &adjustment(5, "Intento"),
+        )
+        .await;
+    assert_eq!(points.status, StatusCode::FORBIDDEN);
+    let cancel = staff
+        .post(
+            "/v1/scans/cancel",
+            &CancelScanRequest {
+                client_scan_id: new_client_scan_id(),
+                reason: "Intento".into(),
+            },
+        )
+        .await;
+    assert_eq!(cancel.status, StatusCode::FORBIDDEN);
+
+    let history = staff.get(&format!("/v1/participants/{id}/history")).await;
+    assert_eq!(history.status, StatusCode::OK, "anyone logged in may look");
+}
+
+/// A scan recorded by mistake can be cancelled: that person loses its
+/// points, nobody else's place or points change, and the history shows
+/// both the scan and its removal [decisions 5, 20].
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn a_mistaken_scan_can_be_cancelled(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 2).await;
+    let s1 = stage(&admin, "Etapa 1", Grouping::Individual, None).await;
+    contest(&admin, s1, "Carrera", ContestKind::RankedScan, &[10, 9]).await;
+    let activity = activity_of(&admin, "Carrera").await;
+    admin
+        .post(&format!("/v1/activities/{activity}/start"), &())
+        .await
+        .ok::<ControlResponse>();
+
+    let wrong = ScanRequest {
+        source: Source::Typed,
+        ..tap(code_of(&pool, 1).await)
+    };
+    let right = tap(code_of(&pool, 2).await);
+    let answer: ScanBatchResponse = admin
+        .post(
+            "/v1/scans",
+            &ScanBatch {
+                scans: vec![wrong.clone(), right],
+            },
+        )
+        .await
+        .ok();
+    // Who placed first depends on the tap times; read each one's points.
+    let points = |i: usize| answer.results[i].points_awarded.unwrap();
+    let (wrong_points, right_points) = (points(0), points(1));
+    let (one, two) = (id_of(&pool, 1).await, id_of(&pool, 2).await);
+    let history = |id: i32| format!("/v1/participants/{id}/history");
+
+    let before: PointHistory = admin.get(&history(one)).await.ok();
+    assert_eq!(before.entries[0].source, EntrySource::Typed);
+    assert_eq!(before.entries[0].cancel_scan, Some(wrong.client_scan_id));
+
+    let req = CancelScanRequest {
+        client_scan_id: wrong.client_scan_id,
+        reason: "Camiseta equivocada".into(),
+    };
+    let done: CancelScanResponse = admin.post("/v1/scans/cancel", &req).await.ok();
+    assert_eq!(
+        (done.status, done.removed, done.new_total),
+        (CancelStatus::Ok, wrong_points, 0)
+    );
+    let again: CancelScanResponse = admin.post("/v1/scans/cancel", &req).await.ok();
+    assert_eq!(again.status, CancelStatus::AlreadyCancelled);
+
+    let other: PointHistory = admin.get(&history(two)).await.ok();
+    assert_eq!(
+        other.total, right_points,
+        "the other person keeps their points"
+    );
+
+    let after: PointHistory = admin.get(&history(one)).await.ok();
+    assert_eq!(after.entries[0].delta, -wrong_points);
+    assert_eq!(
+        after.entries[0].reason.as_deref(),
+        Some("Registro anulado: Camiseta equivocada")
+    );
+    assert!(after.entries[1].cancelled);
+    assert_eq!(after.entries[1].cancel_scan, None, "not offered twice");
+
+    let unknown = CancelScanRequest {
+        client_scan_id: new_client_scan_id(),
+        reason: "Nada".into(),
+    };
+    assert_eq!(
+        admin.post("/v1/scans/cancel", &unknown).await.status,
+        StatusCode::BAD_REQUEST,
+        "a scan still in a phone's queue"
     );
 }

@@ -3,9 +3,11 @@
 //! this only turns its answers into Kotlin records, and Kotlin's input into
 //! request bodies.
 
+use pm_core::ids::{from_hex16, new_client_scan_id, to_hex};
 use pm_core::wire::{
-    self, Church, ChurchInput, ContestKind, ControlResponse, ControlStatus, Leaderboard,
-    Participant, ParticipantInput, RunState, Saved, Schedule,
+    self, CancelScanRequest, CancelScanResponse, CancelStatus, Church, ChurchInput, ContestKind,
+    ControlResponse, ControlStatus, EntrySource, Leaderboard, Participant, ParticipantInput,
+    PointHistory, PointsAdjusted, PointsAdjustment, RunState, Saved, Schedule,
 };
 
 use crate::{ActivityView, FfiError};
@@ -259,6 +261,162 @@ pub fn decode_saved(body: Vec<u8>) -> Result<i32, FfiError> {
     Ok(saved.id)
 }
 
+// --------------------------------------------------------- points by hand
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum EntrySourceView {
+    Nfc,
+    Qr,
+    Typed,
+    Manual,
+    System,
+}
+
+impl From<EntrySource> for EntrySourceView {
+    /// Maps a ledger source.
+    /// EntrySource::Typed -> EntrySourceView::Typed
+    fn from(s: EntrySource) -> Self {
+        match s {
+            EntrySource::Nfc => Self::Nfc,
+            EntrySource::Qr => Self::Qr,
+            EntrySource::Typed => Self::Typed,
+            EntrySource::Manual => Self::Manual,
+            EntrySource::System => Self::System,
+        }
+    }
+}
+
+/// One row of a participant's points ledger.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct PointEntryView {
+    pub at_ms: i64,
+    /// Positive when added, negative when removed.
+    pub delta: i32,
+    /// What was asked, when a removal stopped at zero.
+    pub requested: Option<i32>,
+    pub total_after: i32,
+    pub source: EntrySourceView,
+    pub activity: Option<String>,
+    pub position: Option<i32>,
+    pub by: String,
+    pub reason: Option<String>,
+    /// The scan to pass to `encode_cancel_scan`, while it can be cancelled.
+    pub cancel_scan: Option<String>,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct PointHistoryView {
+    pub total: i32,
+    pub entries: Vec<PointEntryView>,
+}
+
+/// Decodes a points ledger.
+/// GET /v1/participants/17/history body -> PointHistoryView { total: 35, .. }
+#[uniffi::export]
+pub fn decode_point_history(body: Vec<u8>) -> Result<PointHistoryView, FfiError> {
+    let h: PointHistory = wire::decode("PointHistory", &body)?;
+    Ok(PointHistoryView {
+        total: h.total,
+        entries: h
+            .entries
+            .into_iter()
+            .map(|e| PointEntryView {
+                at_ms: e.at_ms,
+                delta: e.delta,
+                requested: e.requested,
+                total_after: e.total_after,
+                source: e.source.into(),
+                activity: e.activity,
+                position: e.position,
+                by: e.by,
+                reason: e.reason,
+                cancel_scan: e.cancel_scan.map(|id| to_hex(&id)),
+                cancelled: e.cancelled,
+            })
+            .collect(),
+    })
+}
+
+/// A fresh id for a change by hand. Keep it until the change succeeds:
+/// sending it again after a lost answer is then recognised, not repeated.
+/// () -> "9f3c…" (32 hex characters)
+#[uniffi::export]
+#[must_use]
+pub fn new_request_id() -> String {
+    to_hex(&new_client_scan_id())
+}
+
+/// Encodes a change by hand: positive `delta` adds, negative removes.
+/// ("9f3c…", -10, "Se salió de la fila") -> PointsAdjustment bytes
+#[uniffi::export]
+pub fn encode_points_adjustment(
+    request_id: String,
+    delta: i32,
+    reason: String,
+) -> Result<Vec<u8>, FfiError> {
+    Ok(wire::encode(
+        "PointsAdjustment",
+        &PointsAdjustment {
+            client_request_id: from_hex16(&request_id)?,
+            delta,
+            reason,
+        },
+    )?)
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct PointsAdjustedView {
+    pub requested: i32,
+    pub applied: i32,
+    pub new_total: i32,
+}
+
+/// Decodes what a change by hand did.
+/// body -> PointsAdjustedView { requested: 8, applied: 5, new_total: 0 }
+#[uniffi::export]
+pub fn decode_points_adjusted(body: Vec<u8>) -> Result<PointsAdjustedView, FfiError> {
+    let r: PointsAdjusted = wire::decode("PointsAdjusted", &body)?;
+    Ok(PointsAdjustedView {
+        requested: r.requested,
+        applied: r.applied,
+        new_total: r.new_total,
+    })
+}
+
+/// Encodes cancelling a scan. `scan` is a history row's `cancel_scan`, or
+/// the id a scan card was queued under (with or without dashes).
+/// ("0b7e…", "Camiseta equivocada") -> CancelScanRequest bytes
+#[uniffi::export]
+pub fn encode_cancel_scan(scan: String, reason: String) -> Result<Vec<u8>, FfiError> {
+    Ok(wire::encode(
+        "CancelScanRequest",
+        &CancelScanRequest {
+            client_scan_id: from_hex16(&scan.replace('-', ""))?,
+            reason,
+        },
+    )?)
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct CancelResultView {
+    pub already_cancelled: bool,
+    pub removed: i32,
+    pub new_total: i32,
+}
+
+/// Decodes the answer to cancelling a scan.
+/// body -> CancelResultView { removed: 10, new_total: 25, .. }
+#[uniffi::export]
+pub fn decode_cancel_scan(body: Vec<u8>) -> Result<CancelResultView, FfiError> {
+    let r: CancelScanResponse = wire::decode("CancelScanResponse", &body)?;
+    Ok(CancelResultView {
+        already_cancelled: r.status == CancelStatus::AlreadyCancelled,
+        removed: r.removed,
+        new_total: r.new_total,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +475,26 @@ mod tests {
                 active: true,
             }
         );
+    }
+
+    #[test]
+    fn a_scan_is_cancelled_by_either_form_of_its_id() {
+        let id = [0xab; 16];
+        let hex = to_hex(&id);
+        let uuid = pm_core::ids::to_uuid_text(&id);
+        for given in [hex, uuid] {
+            let body = encode_cancel_scan(given, "Camiseta equivocada".into()).unwrap();
+            let req: CancelScanRequest = wire::decode("c", &body).unwrap();
+            assert_eq!(req.client_scan_id, id);
+        }
+    }
+
+    #[test]
+    fn a_change_by_hand_keeps_its_request_id() {
+        let id = new_request_id();
+        let body = encode_points_adjustment(id.clone(), -10, "Se salió".into()).unwrap();
+        let req: PointsAdjustment = wire::decode("p", &body).unwrap();
+        assert_eq!((to_hex(&req.client_request_id), req.delta), (id, -10));
     }
 
     #[test]
