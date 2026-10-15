@@ -1,131 +1,178 @@
 # Development
 
-Written for engineers joining this repo who have not set up the toolchain
-yet.
+Written for engineers joining this repo who have not set up the toolchain yet.
 
 ## Prerequisites
 
 | Tool | Why | Install |
 | --- | --- | --- |
-| Rust 1.98.1 | Pinned in `rust-toolchain.toml`; rustup installs it on first use | `winget install Rustlang.Rustup` |
-| MSVC C++ build tools | Rust links through `link.exe` on Windows, and rusqlite compiles SQLite from C | `winget install Microsoft.VisualStudio.2022.BuildTools --override "--add Microsoft.VisualStudio.Workload.VCTools"` |
-| LLVM / clang | Compiles SQLite to wasm; MSVC cannot target wasm | `winget install LLVM.LLVM` |
-| Node 20+ | Both frontends | `winget install OpenJS.NodeJS.LTS` |
-| `wasm-pack` | Packages `crates/wasm` for the browser | `cargo install wasm-pack` |
-| `cargo-ndk` | Cross-compiles `crates/ffi` for Android ABIs | `cargo install cargo-ndk` |
-| Android SDK 36 + NDK 27 | Android shell | Android Studio, or `sdkmanager --install "ndk;27.2.12479018"` |
-| JDK 17 | Gradle and AGP | `winget install EclipseAdoptium.Temurin.17.JDK` |
-| PostgreSQL 18+ | Server | `winget install PostgreSQL.PostgreSQL.18` |
+| Rust 1.98.1 | Pinned in `rust-toolchain.toml`; rustup installs it and the Android targets on first use | `winget install Rustlang.Rustup` |
+| MSVC C++ build tools | Rust links through `link.exe` on Windows, and SQLite is compiled from C | `winget install Microsoft.VisualStudio.2022.BuildTools --override "--add Microsoft.VisualStudio.Workload.VCTools"` |
+| PostgreSQL 18 | The server and every point rule | `winget install PostgreSQL.PostgreSQL.18` |
+| Node 20+ | Admin panel and desktop app | `winget install OpenJS.NodeJS.LTS` |
+| JDK 17 | Gradle and the Android build | `winget install EclipseAdoptium.Temurin.17.JDK` |
+| Android SDK 36 and NDK 27 | Android app | Android Studio, or `sdkmanager --install "ndk;27.2.12479018"` |
+| `cargo-ndk` | Cross-compiles the Rust core for Android | `cargo install cargo-ndk` |
 
-`rustup` installs the extra targets automatically from
-`rust-toolchain.toml`: `wasm32-unknown-unknown` and the three Android ABIs.
+### A Windows trap
 
-### A Windows-specific trap
+If you run `cargo` from Git Bash, `/usr/bin/link` from coreutils shadows MSVC's
+`link.exe` and every build fails with `link: extra operand`. Run cargo from
+PowerShell, or put the MSVC tools ahead of `/usr/bin` on `PATH`.
 
-If you run `cargo` from Git Bash, `/usr/bin/link` (GNU coreutils) shadows
-MSVC's `link.exe` and every build fails with `link: extra operand`. Run
-cargo from PowerShell, or put the MSVC tools ahead of `/usr/bin` on `PATH`.
+## Local settings
+
+Copy `.env.example` to `.env` and fill it in. `.env` is gitignored. The server
+and the database tests read `DATABASE_URL` from it.
+
+The database named in `DATABASE_URL` must exist, and its user must be able to
+create databases, because each database test runs in a fresh one:
+
+```sh
+psql -U postgres -c "CREATE DATABASE point_management"
+```
 
 ## Two workspaces
 
-`crates/server` is excluded from the repo workspace and has its own
-lockfile. A dependency conflict forces this; see
-[adr/0004](adr/0004-separate-server-workspace.md).
+`crates/server` has its own lockfile, because sqlx and rusqlite cannot share
+one; see [adr/0004](adr/0004-separate-server-workspace.md).
 
 ```sh
-cargo test --workspace                                # clients + core
-cargo test --manifest-path crates/server/Cargo.toml   # server
+cargo test --workspace --all-features                  # core and phone layer
+cargo test --manifest-path crates/server/Cargo.toml    # server and database
 ```
 
-Anything you change in `crates/core` needs both, because the server builds
-it with `default-features = false` and the clients build it with the SQLite
-store enabled.
+A change in `crates/core` needs both: the server builds it without the phone
+outbox, and the phone layer builds it with it.
 
-## Core
+Both must stay clean under:
 
 ```sh
-cargo test -p pm-core                       # with the SQLite store
-cargo test -p pm-core --no-default-features # the shape the server sees
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo clippy --manifest-path crates/server/Cargo.toml --all-targets -- -D warnings
 ```
 
-`crates/core/tests/store_contract.rs` is the contract any `EventStore` has
-to satisfy. `crates/core/tests/sync_protocol.rs` runs the sync engine
-against a second, deliberately naive server implementation, so a bug in the
-real server's SQL has somewhere to show up as a disagreement.
+## The database
+
+The schema and every point rule are in `migrations/0001_schema.sql`. The
+server applies migrations when it starts.
+
+`crates/server/tests/db_functions.rs` tests the rules against a real
+PostgreSQL. Each test ends by calling `check_invariants()`, which returns
+nothing when the ledger, cached totals and rankings agree. The same function
+can be run by hand during the event:
+
+```sql
+SELECT * FROM check_invariants();
+```
+
+`docs/schema.sql` is the organiser's original design, kept for reference. The
+migration is the source of truth.
 
 ## Server
 
 ```sh
-createdb point_management
-cp .env.example .env    # then fill in AUTH_SIGNING_KEY
 cargo run --manifest-path crates/server/Cargo.toml
 ```
 
-Migrations in `migrations/` run automatically on start.
+It listens on `BIND_ADDR` from `.env`. It needs `CHIP_KEY` there too: 64 hex
+characters, generated once with `openssl rand -hex 32`.
 
-Queries use the sqlx runtime API, not the `query!` macros, so the workspace
-builds without a live database. The trade is that SQL errors surface in
-integration tests rather than at compile time.
-
-## Windows
+A fresh database has no users. Create the first admin, who then creates
+everyone else from the admin panel:
 
 ```sh
-cd apps/windows
-npm install
-npm run tauri dev
+PM_ADMIN_PASSWORD='at-least-8-chars' cargo run --manifest-path crates/server/Cargo.toml -- create-admin admin
 ```
 
-The Rust side lives in `apps/windows/src-tauri` and is a member of the repo
-workspace. The frontend is Vite with no framework; the Rust core owns all
-the state worth owning.
+### Live updates
 
-## Browser
+Every client keeps `GET /v1/events` open, a server-sent event stream. After
+each successful change the server sends the names of what it touched
+(`churches`, `participants`, `schedule`, `activity`, `teams`, `scores`,
+`users`), and each open screen reloads just those parts, so nothing needs a
+manual refresh. Notices carry no data. Which paths publish which topics is
+one table in `crates/server/src/events.rs`; a new endpoint is covered by its
+path, and a new section of the API needs a line there.
+
+The rule for every screen, on every platform: it listens to the topic of
+**everything it shows**, not just its main subject. A participant list shows
+point totals, so it needs `scores` as well as `participants`. Web pages
+subscribe with `onChange` (`apps/web/src/lib/live.ts`), phone admin screens
+with `ReloadOn` (`ui/Admin.kt`), and the phone's own loops in
+`Controller.onChanged`.
+
+## Admin panel and desktop app
 
 ```sh
-cd apps/web
-npm install
-npm run dev     # runs wasm-pack first, then vite
+cd apps/web && npm install && npm run dev        # browser, port 5173
+cd apps/windows && npm install && npm run dev    # same panel in a desktop window
 ```
 
-The core runs in a Web Worker. This is not optional: OPFS exposes
-`createSyncAccessHandle` only off the main thread, and the store is a
-blocking API that would freeze the page.
+The panel talks to `VITE_API_URL`, default `http://localhost:8080`. The
+public leaderboard is at `#/tablero` and needs no login.
 
-`src/wasm/` is generated by `wasm-pack` and is gitignored.
+`npm run build` type-checks, runs the codec test, then builds. The codec test
+decodes real messages that Rust encoded (`src/wire-fixtures.json`) and must
+re-encode them byte for byte. After changing a wire type, regenerate them:
+
+```sh
+PM_UPDATE_FIXTURES=1 cargo test -p pm-core
+```
+
+and update `src/wire-schema.json`; a Rust test fails until both are current.
 
 ## Android
 
-```sh
-cd apps/android
-./gradlew installDebug
+The app needs the server address and the same chip key as the server. Put
+them in `apps/android/local.properties`, which is gitignored:
+
+```properties
+pm.serverUrl=http://10.0.2.2:8080
+pm.chipKey=<the CHIP_KEY from .env>
+pm.chipKeyVersion=1
 ```
 
-The Gradle build compiles `crates/ffi` with `cargo-ndk`, then runs
-`uniffi-bindgen` against the resulting `.so` to generate Kotlin. UniFFI
-reads the exported surface out of the compiled library, so the order
-matters and is wired as a task dependency.
+`10.0.2.2` is the host machine as seen from the emulator; use the server's
+LAN address for a real phone. Plain HTTP works only in debug builds.
 
-Debug builds target `arm64-v8a` only. Release builds do all three ABIs.
-Set `ANDROID_NDK_HOME` if `cargo-ndk` cannot find the NDK.
+Set `ANDROID_HOME` and `ANDROID_NDK_HOME`, then:
 
-## What is verified, and what is not
+```sh
+cd apps/android
+./gradlew assembleDebug
+```
 
-Verified on the machine this was set up on:
+Gradle compiles `crates/ffi` with `cargo-ndk`, then generates the Kotlin
+bindings from the compiled library. Debug builds target `arm64-v8a` only;
+release builds all three ABIs.
 
-- `cargo test --workspace` passes, 21 tests in `pm-core`.
-- `cargo check` is clean for the client workspace and the server workspace.
-- `cargo check -p pm-wasm --target wasm32-unknown-unknown` is clean, so
-  rusqlite and the OPFS VFS do build for the browser.
+To prepare shirts, log in on the phone as someone with the "Registrar
+participantes" permission and use "Grabar chip" from the menu.
 
-Not yet exercised:
+### A Windows editing trap
 
-- No server has been run against a real PostgreSQL instance. The SQL is
-  unverified beyond compiling.
-- The three shells have not been launched. The Rust and Kotlin and
-  TypeScript compile or typecheck, but no UI has rendered and no end-to-end
-  sync has happened against the real server.
-- Nothing has been run on a device or emulator.
+Do not edit repo files through PowerShell `Get-Content` and `Set-Content`.
+Windows PowerShell 5.1 reads UTF-8 as Windows-1252 and garbles every accented
+character, which in a Spanish-language app is most files.
 
-The first end-to-end run is the obvious next task: start Postgres, run the
-server, and drive one shell through register, earn, spend, sync.
+## What is verified
+
+- Core and phone layer: 47 tests, including a 50-byte budget for one scan,
+  chip tamper detection, outbox durability, the offline name list and the
+  phone's admin-screen codecs.
+- Database rules: 26 tests against PostgreSQL 18, including late-scan
+  re-ranking, the ranking freeze, concurrent retries, ten phones at once,
+  wiping an activity's points (`migrations/0003_wipe_activity.sql`), and
+  shirt numbers typed on the phone, kept apart as `typed` for the audit.
+- API: 21 tests over HTTP covering login, permissions, participants and
+  import from CSV and Excel, the schedule, deleting and resetting contests,
+  live control, scanning, team results, the name list, the public
+  leaderboard, and change notices reaching every open stream.
+- Admin panel: type-checked, and its codec proven against Rust with 12 tests.
+- The server binary, run for real: login, CORS, Brotli compression and the
+  protocol guard answer correctly over HTTP.
+- Everything is clippy-clean and formatted; the APK builds.
+
+Not yet exercised: the app on a phone, reading or writing real NFC tags, the
+camera QR path, and the admin panel clicked through in a browser.

@@ -24,6 +24,8 @@ where
 {
     type Rejection = ApiError;
 
+    /// Decodes request body.
+    /// [MessagePack bytes] -> MsgPack(ScanBatch)
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
         // Accept a missing content type. Some mobile HTTP stacks drop it on
         // retry, and rejecting those costs us a sync round for no gain: the
@@ -49,6 +51,8 @@ where
 }
 
 impl<T: Serialize> IntoResponse for Msgpack<T> {
+    /// Encodes response body.
+    /// MsgPack(Saved { id: 7 }) -> 200 + [bytes]
     fn into_response(self) -> Response {
         match pm_core::wire::encode("response body", &self.0) {
             Ok(bytes) => {

@@ -3,7 +3,6 @@ resolver = "3"
 members = [
     "crates/core",
     "crates/ffi",
-    "crates/wasm",
     "apps/windows/src-tauri",
 ]
 # The server is its own workspace root. See the comment at the top of
@@ -35,7 +34,7 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# Deliberately not `panic = "abort"`. UniFFI catches a Rust panic and hands
+# Kotlin an exception the scanning app can recover from; with abort the same
+# panic would kill the app mid-event.
 
-[profile.release.package.pm-wasm]
-opt-level = "z"

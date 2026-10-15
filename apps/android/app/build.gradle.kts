@@ -1,4 +1,5 @@
 import org.gradle.internal.os.OperatingSystem
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -97,6 +98,21 @@ val generateUniffiBindings by tasks.registering(Exec::class) {
     outputs.dir(generatedBindings)
 }
 
+/**
+ * Settings baked into the app, read from `apps/android/local.properties`
+ * (gitignored) or `-P` on the command line:
+ *
+ *   pm.serverUrl=https://puntos.example.org
+ *   pm.chipKey=<64 hex characters, the same as CHIP_KEY on the server>
+ *   pm.chipKeyVersion=1
+ */
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+fun setting(name: String, default: String): String =
+    (project.findProperty(name) as String?) ?: localProps.getProperty(name, default)
+
 android {
     namespace = "com.pointmanagement"
     compileSdk = 36
@@ -107,14 +123,22 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
+
+        // 10.0.2.2 is the host machine as seen from the Android emulator.
+        buildConfigField("String", "SERVER_URL", "\"${setting("pm.serverUrl", "http://10.0.2.2:8080")}\"")
+        buildConfigField("String", "CHIP_KEY", "\"${setting("pm.chipKey", "")}\"")
+        buildConfigField("int", "CHIP_KEY_VERSION", setting("pm.chipKeyVersion", "1"))
     }
 
     buildTypes {
         debug {
             isMinifyEnabled = false
+            // Plain HTTP only in debug builds, for a server on the local network.
+            manifestPlaceholders["cleartext"] = "true"
         }
         release {
             isMinifyEnabled = true
+            manifestPlaceholders["cleartext"] = "false"
             isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -136,6 +160,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     sourceSets {
@@ -158,21 +183,35 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
     dependsOn(generateUniffiBindings)
 }
 
+// The packager reads jniLibs, which the Rust build writes. Gradle refuses to
+// guess that order, so it is declared for every variant's merge task.
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }
+    .configureEach { dependsOn(buildRustLibrary) }
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.lifecycle.process)
     implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.biometric)
 
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material.icons.core)
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     implementation(libs.okhttp)
+
+    implementation(libs.camerax.core)
+    implementation(libs.camerax.camera2)
+    implementation(libs.camerax.lifecycle)
+    implementation(libs.camerax.view)
+    implementation(libs.mlkit.barcode)
 
     // UniFFI-generated Kotlin calls into the .so through JNA.
     implementation(variantOf(libs.jna) { artifactType("aar") })

@@ -2,21 +2,17 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
 
 env:
   CARGO_TERM_COLOR: always
-  # Fail on warnings everywhere, so lint debt cannot accumulate quietly.
-  RUSTFLAGS: -D warnings
 
 jobs:
-  # The client workspace and the server workspace have separate lockfiles
-  # (see docs/adr/0004). Both must be checked; a change to crates/core can
-  # break one and not the other, because the server builds it with
-  # default-features off.
+  # The core and phone layer. The desktop crate is left out here because
+  # Tauri needs WebKit system libraries on Linux; it is checked on Windows.
   core:
-    name: Core and client crates
+    name: Core and phone layer
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,23 +26,27 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy -p pm-core -p pm-ffi --all-targets --all-features
+        run: cargo clippy -p pm-core -p pm-ffi --all-targets --all-features -- -D warnings
 
       - name: Test
-        run: cargo test -p pm-core --all-features
+        run: cargo test -p pm-core -p pm-ffi --all-features
 
-      - name: Test without the SQLite store
+      - name: Test without the phone outbox, as the server builds it
         run: cargo test -p pm-core --no-default-features
 
+  # The server has its own lockfile (ADR 0004). Its tests run every point
+  # rule against a real PostgreSQL; each test creates a fresh database, so
+  # the user must be able to create databases. The image's user is a
+  # superuser.
   server:
-    name: Server
+    name: Server and database rules
     runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:18
         env:
-          POSTGRES_PASSWORD: point
           POSTGRES_USER: point
+          POSTGRES_PASSWORD: point
           POSTGRES_DB: point_management
         options: >-
           --health-cmd pg_isready
@@ -55,6 +55,30 @@ jobs:
           --health-retries 5
         ports:
           - 5432:5432
+    env:
+      DATABASE_URL: postgres://point:point@localhost:5432/point_management
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/server
+
+      - name: Format
+        run: cargo fmt --manifest-path crates/server/Cargo.toml --all --check
+
+      - name: Clippy
+        run: cargo clippy --manifest-path crates/server/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --manifest-path crates/server/Cargo.toml
+
+  desktop:
+    name: Desktop app
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -62,38 +86,11 @@ jobs:
           toolchain: "1.98.1"
           components: clippy
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: crates/server
-
       - name: Clippy
-        run: cargo clippy --manifest-path crates/server/Cargo.toml --all-targets
-
-      - name: Test
-        run: cargo test --manifest-path crates/server/Cargo.toml
-        env:
-          DATABASE_URL: postgres://point:point@localhost:5432/point_management
-          AUTH_SIGNING_KEY: ci-only-key-that-is-long-enough-to-pass
-
-  wasm:
-    name: Browser target
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.98.1"
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-
-      # sqlite-wasm-rs compiles SQLite to wasm with clang.
-      - name: Install clang
-        run: sudo apt-get update && sudo apt-get install -y clang
-
-      - name: Check
-        run: cargo check -p pm-wasm --target wasm32-unknown-unknown
+        run: cargo clippy -p pm-windows --all-targets -- -D warnings
 
   web:
-    name: Web shell
+    name: Admin panel
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -102,16 +99,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: apps/web/package-lock.json
-      - run: npm ci
-      # Typecheck only. Building needs wasm-pack, which the `wasm` job
-      # already proves compiles.
-      - run: npx tsc --noEmit
+          node-version: 22
+      - run: npm install
+      # Type-checks, runs the codec test against Rust fixtures, then builds.
+      - run: npm run build
 
   android:
-    name: Android shell
+    name: Android app
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -130,7 +124,9 @@ jobs:
         run: cargo install cargo-ndk --locked
 
       - name: Install NDK
-        run: sdkmanager --install "ndk;27.2.12479018"
+        run: |
+          sdkmanager --install "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Assemble
         working-directory: apps/android

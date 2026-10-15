@@ -1,108 +1,1218 @@
-//! Wire format.
+//! Messages between the apps and the server.
 //!
-//! Everything crossing a network boundary is MessagePack, encoded with named
-//! fields. Named costs a few bytes per message against positional arrays and
-//! buys the ability to add an optional field without breaking a client that
-//! has not shipped yet, which on mobile is the difference between a rollout
-//! and a forced upgrade.
+//! Encoded as compact MessagePack [decision 26 in docs/implementation_plan.md]:
 //!
-//! The content type is `application/msgpack`.
+//! - Struct fields go by **position**, not by name. `rmp_serde::to_vec`
+//!   writes a struct as an array, so field names never cross the network.
+//! - Ids and chip codes travel as raw bytes (`bin 8`), not as text.
+//! - Times travel as whole milliseconds since the Unix epoch.
+//! - Small enums travel as a single integer.
+//!
+//! Both ends must agree on field order. Every request carries
+//! [`PROTOCOL_HEADER`] with [`PROTOCOL_VERSION`], and the server refuses a
+//! mismatch with "Actualice la aplicación".
+//!
+//! The web admin panel keeps its own copy of every field order in
+//! `apps/web/src/wire-schema.json`. A test in this file fails if the two
+//! drift apart. **When you add, remove or reorder a field: bump
+//! [`PROTOCOL_VERSION`] and update that file.**
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_repr::{Deserialize_repr, Serialize_repr};
 
 use crate::error::{Error, Result};
-use crate::event::{DeviceId, Event, EventId, SequencedEvent};
-use crate::id::Seq;
+use crate::ids::ClientScanId;
 
-/// Media type sent and accepted by every sync endpoint.
+/// Wire protocol version. See the module docs before changing any type here.
+pub const PROTOCOL_VERSION: u16 = 1;
+
+/// Header every client request carries, holding [`PROTOCOL_VERSION`].
+pub const PROTOCOL_HEADER: &str = "x-pm-protocol";
+
+/// Header on every server response: server time in milliseconds, so any
+/// answer, even an empty "not modified", refines a phone's clock.
+pub const SERVER_TIME_HEADER: &str = "x-pm-server-time";
+
+/// Media type of every request and response body.
 pub const CONTENT_TYPE: &str = "application/msgpack";
 
-/// Largest batch a client may push in one request.
-pub const MAX_PUSH_BATCH: usize = 500;
+/// Largest number of queued scans a phone sends in one request.
+pub const MAX_SCAN_BATCH: usize = 50;
 
-/// Largest batch the server will return from a pull.
-pub const MAX_PULL_BATCH: u16 = 500;
-
-/// Encode a value as MessagePack with named fields.
+/// Encodes MessagePack bytes.
+/// ScanBatch -> [0x92, 0x01, ...]
 pub fn encode<T: Serialize>(what: &'static str, value: &T) -> Result<Vec<u8>> {
-    rmp_serde::to_vec_named(value).map_err(|source| Error::Encode { what, source })
+    rmp_serde::to_vec(value).map_err(|source| Error::Encode { what, source })
 }
 
-/// Decode MessagePack produced by [`encode`].
+/// Decodes MessagePack bytes.
+/// [0x92, 0x01, ...] -> ScanBatch
 pub fn decode<T: for<'de> Deserialize<'de>>(what: &'static str, bytes: &[u8]) -> Result<T> {
     rmp_serde::from_slice(bytes).map_err(|source| Error::Decode { what, source })
 }
 
-/// Client to server: here is everything I recorded while you were not looking.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PushRequest {
-    pub device: DeviceId,
-    /// In local log order. At most [`MAX_PUSH_BATCH`] entries.
-    pub events: Vec<Event>,
+/// A one-byte enum on the wire, with a default for [`Default`] derives.
+macro_rules! wire_enum {
+    ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident = $value:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
+        #[repr(u8)]
+        pub enum $name {
+            #[default]
+            $($(#[$vmeta])* $variant = $value),+
+        }
+    };
 }
 
-/// Server to client: what happened to each event you sent.
-///
-/// A push is idempotent. Re-sending an event the server already holds lands
-/// it in `duplicates`, not `rejected`, so a client that lost the response to
-/// a successful push can simply send again.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PushResponse {
-    pub accepted: Vec<EventId>,
-    pub duplicates: Vec<EventId>,
-    pub rejected: Vec<Rejection>,
-    /// Highest sequence the server holds now. The client pulls from here.
-    pub watermark: Seq,
+// ================================================================ scanning
+
+wire_enum!(
+    /// How the participant code was read.
+    Source {
+        Nfc = 0,
+        Qr = 1,
+        /// The number printed on the shirt, keyed in by staff.
+        Typed = 2,
+    }
+);
+
+impl Source {
+    /// Names SQL source.
+    /// Source::Qr -> "qr"
+    #[must_use]
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            Self::Nfc => "nfc",
+            Self::Qr => "qr",
+            Self::Typed => "typed",
+        }
+    }
 }
 
-/// One event the server refused, and why.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Rejection {
-    pub event: EventId,
-    pub code: RejectCode,
-    /// Human-readable detail for logs and support, not for parsing.
-    pub detail: String,
+/// One tap, as the phone recorded it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanRequest {
+    #[serde(with = "bytes16")]
+    pub client_scan_id: ClientScanId,
+    /// The participant code, after the chip or QR payload has been opened.
+    #[serde(with = "bytes16")]
+    pub code: [u8; 16],
+    pub source: Source,
+    /// Tap time on the server's clock: the phone's clock plus its measured
+    /// offset. This is the ranking key.
+    pub tapped_at_ms: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RejectCode {
-    /// The event targets a member the server has never seen.
-    UnknownMember,
-    /// Replaying it against server state would break a domain rule, most
-    /// often a spend that another device already drew the balance down for.
-    ConflictsWithServerState,
-    /// Structurally invalid: blank name, zero amount, missing reason.
-    Malformed,
-    /// The device is not permitted to write for this member.
-    Forbidden,
+/// Scans sent together, oldest tap first. One tap is a batch of one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanBatch {
+    pub scans: Vec<ScanRequest>,
 }
 
-/// Client to server: what has happened since I last checked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PullRequest {
-    /// Exclusive lower bound. [`Seq::ORIGIN`] means "send me everything".
-    pub after: Seq,
-    /// Clamped server-side to [`MAX_PULL_BATCH`].
-    pub limit: u16,
+wire_enum!(
+    /// What happened to one scan. Mirrors the statuses of `record_scan`.
+    ScanStatus {
+        /// Points were awarded.
+        Ok = 0,
+        /// This person was already scanned in this activity. Nothing changed.
+        Duplicate = 1,
+        /// This exact scan was already stored; the original result is repeated.
+        AlreadyProcessed = 2,
+        /// No active participant has this code.
+        UnknownCode = 3,
+        /// No scan activity was running at the tap time.
+        NoActiveActivity = 4,
+    }
+);
+
+impl ScanStatus {
+    /// Parses scan status.
+    /// "duplicate" -> ScanStatus::Duplicate
+    pub fn from_sql(text: &str) -> Result<Self> {
+        Ok(match text {
+            "ok" => Self::Ok,
+            "duplicate" => Self::Duplicate,
+            "already_processed" => Self::AlreadyProcessed,
+            "unknown_code" => Self::UnknownCode,
+            "no_active_activity" => Self::NoActiveActivity,
+            other => return Err(Error::Invalid(format!("unknown scan status {other:?}"))),
+        })
+    }
 }
 
-/// Server to client: a page of the global log.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PullResponse {
-    /// Ascending by `seq`, contiguous, starting just after the requested
-    /// cursor.
-    pub events: Vec<SequencedEvent>,
-    /// Highest sequence the server holds, whether or not it fit in this page.
-    pub watermark: Seq,
-    /// True when more pages remain past the last entry returned.
-    pub more: bool,
+/// The server's answer for one scan: everything the result card shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanResult {
+    #[serde(with = "bytes16")]
+    pub client_scan_id: ClientScanId,
+    pub status: ScanStatus,
+    pub participant_name: Option<String>,
+    pub activity_name: Option<String>,
+    pub previous_total: Option<i32>,
+    pub points_awarded: Option<i32>,
+    pub new_total: Option<i32>,
+    /// Place in a ranked activity. Provisional until the ranking freezes.
+    pub position: Option<i32>,
 }
 
-/// Error body returned for a request that failed as a whole, as opposed to
-/// individual events inside an otherwise valid push.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Answer to a [`ScanBatch`]: one result per scan in the same order, plus
+/// what the scan screen needs so it never fetches anything separately.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanBatchResponse {
+    pub results: Vec<ScanResult>,
+    pub current: Option<CurrentActivity>,
+    pub server_time_ms: i64,
+}
+
+// ============================================================== activities
+
+wire_enum!(
+    /// Which screen the phone shows while an activity runs.
+    ActivityKind {
+        /// Staff scan shirts; points go to each scanned person.
+        Scan = 0,
+        /// Staff type in one result per team.
+        Team = 1,
+    }
+);
+
+/// The activity running right now.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurrentActivity {
+    pub id: i32,
+    pub name: String,
+    pub kind: ActivityKind,
+    pub stage_name: String,
+    pub started_at_ms: i64,
+}
+
+/// Answer to the idle "what is running now" check. When nothing changed the
+/// server sends "not modified" with no body instead of this.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityStatus {
+    pub current: Option<CurrentActivity>,
+    pub server_time_ms: i64,
+}
+
+// ==================================================================== auth
+
+wire_enum!(
+    Role {
+        Admin = 0,
+        Staff = 1,
+    }
+);
+
+wire_enum!(
+    /// Extra rights an admin grants to a staff member.
+    Permission {
+        Scan = 0,
+        RegisterParticipants = 1,
+        ManualPoints = 2,
+        ManageSchedule = 3,
+    }
+);
+
+impl Permission {
+    pub const ALL: [Self; 4] = [
+        Self::Scan,
+        Self::RegisterParticipants,
+        Self::ManualPoints,
+        Self::ManageSchedule,
+    ];
+
+    /// Names SQL permission.
+    /// Permission::ManualPoints -> "manual_points"
+    #[must_use]
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            Self::Scan => "scan",
+            Self::RegisterParticipants => "register_participants",
+            Self::ManualPoints => "manual_points",
+            Self::ManageSchedule => "manage_schedule",
+        }
+    }
+
+    /// Parses permission text.
+    /// "scan" -> Permission::Scan
+    pub fn from_sql(text: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|p| p.as_sql() == text)
+            .ok_or_else(|| Error::Invalid(format!("unknown permission {text:?}")))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+    /// Shown in the admin panel's session list, e.g. "Samsung A15".
+    pub device_label: String,
+}
+
+/// Who is logged in, and what they may do.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Me {
+    pub id: i32,
+    pub display_name: String,
+    pub role: Role,
+    /// Empty for admins, who may do everything.
+    pub permissions: Vec<Permission>,
+    /// Argon2id hash of this user's access code, so the phone can unlock
+    /// with no signal. `None` until an admin sets a code.
+    pub access_code_hash: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginResponse {
+    /// Bearer token for the `authorization` header.
+    pub token: String,
+    pub me: Me,
+    pub server_time_ms: i64,
+}
+
+// ==================================================================== roster
+
+/// One participant, as the phone caches it to show names with no signal.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterEntry {
+    #[serde(with = "bytes16")]
+    pub code: [u8; 16],
+    pub number: i32,
+    pub name: String,
+    pub active: bool,
+}
+
+/// Participants changed since the version the phone already has.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterResponse {
+    /// Pass back as `since` next time.
+    pub version: i64,
+    pub entries: Vec<RosterEntry>,
+}
+
+// ============================================================= team results
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LadderStep {
+    pub position: i32,
+    pub points: i32,
+}
+
+/// A result already entered for a team.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwardInfo {
+    pub points: i32,
+    pub position: Option<i32>,
+    pub members: i32,
+    pub by: String,
+    pub at_ms: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamCard {
+    pub team_id: i32,
+    pub name: String,
+    pub members: i32,
+    pub award: Option<AwardInfo>,
+}
+
+/// What the team results screen shows: the running team activity, its
+/// placement ladder, and the teams this user may enter results for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamBoard {
+    pub activity: Option<CurrentActivity>,
+    pub ladder: Vec<LadderStep>,
+    pub teams: Vec<TeamCard>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamAwardRequest {
+    /// Minted on the client; a retried request is answered, not repeated.
+    #[serde(with = "bytes16")]
+    pub client_request_id: [u8; 16],
+    pub activity_id: i32,
+    pub team_id: i32,
+    /// Finishing position from the ladder. Exactly one of `position` and
+    /// `points` is set.
+    pub position: Option<i32>,
+    /// A typed number of points per member.
+    pub points: Option<i32>,
+}
+
+wire_enum!(
+    /// Mirrors the statuses of `award_team_points`.
+    AwardStatus {
+        Ok = 0,
+        AlreadyProcessed = 1,
+        AlreadyAwarded = 2,
+        NotTeamActivity = 3,
+        NotRunning = 4,
+        WrongStage = 5,
+        NotAssigned = 6,
+        NoPointsForPosition = 7,
+    }
+);
+
+impl AwardStatus {
+    /// Parses award status.
+    /// "already_awarded" -> AwardStatus::AlreadyAwarded
+    pub fn from_sql(text: &str) -> Result<Self> {
+        Ok(match text {
+            "ok" => Self::Ok,
+            "already_processed" => Self::AlreadyProcessed,
+            "already_awarded" => Self::AlreadyAwarded,
+            "not_team_activity" => Self::NotTeamActivity,
+            "not_running" => Self::NotRunning,
+            "wrong_stage" => Self::WrongStage,
+            "not_assigned" => Self::NotAssigned,
+            "no_points_for_position" => Self::NoPointsForPosition,
+            other => return Err(Error::Invalid(format!("unknown award status {other:?}"))),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamAwardResponse {
+    pub status: AwardStatus,
+    /// The result now stored for the team, whether just entered or earlier.
+    pub award: Option<AwardInfo>,
+}
+
+// ===================================================== live activity control
+
+wire_enum!(
+    /// Mirrors the statuses of `start_activity` and `end_activity`.
+    ControlStatus {
+        Ok = 0,
+        AlreadyRunning = 1,
+        AlreadyEnded = 2,
+        OtherRunning = 3,
+        NotRunning = 4,
+    }
+);
+
+impl ControlStatus {
+    /// Parses control status.
+    /// "other_running" -> ControlStatus::OtherRunning
+    pub fn from_sql(text: &str) -> Result<Self> {
+        Ok(match text {
+            "ok" => Self::Ok,
+            "already_running" => Self::AlreadyRunning,
+            "already_ended" => Self::AlreadyEnded,
+            "other_running" => Self::OtherRunning,
+            "not_running" => Self::NotRunning,
+            other => return Err(Error::Invalid(format!("unknown control status {other:?}"))),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlResponse {
+    pub status: ControlStatus,
+    pub current: Option<CurrentActivity>,
+}
+
+// ================================================================ schedule
+
+wire_enum!(
+    Grouping {
+        Individual = 0,
+        Blocks = 1,
+        LastDigit = 2,
+        EvenOdd = 3,
+    }
+);
+
+impl Grouping {
+    /// Names SQL grouping.
+    /// Grouping::EvenOdd -> "even_odd"
+    #[must_use]
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            Self::Individual => "individual",
+            Self::Blocks => "blocks",
+            Self::LastDigit => "last_digit",
+            Self::EvenOdd => "even_odd",
+        }
+    }
+
+    /// Parses grouping text.
+    /// "last_digit" -> Grouping::LastDigit
+    pub fn from_sql(text: &str) -> Result<Self> {
+        Ok(match text {
+            "individual" => Self::Individual,
+            "blocks" => Self::Blocks,
+            "last_digit" => Self::LastDigit,
+            "even_odd" => Self::EvenOdd,
+            other => return Err(Error::Invalid(format!("unknown grouping {other:?}"))),
+        })
+    }
+}
+
+wire_enum!(
+    /// How a contest scores. The admin screens treat a contest and its one
+    /// activity as a single item [decision 19].
+    ContestKind {
+        RankedScan = 0,
+        FixedScan = 1,
+        Team = 2,
+    }
+);
+
+impl ContestKind {
+    /// Names SQL scoring.
+    /// ContestKind::Team -> "manual"
+    #[must_use]
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            Self::RankedScan => "ranked_scan",
+            Self::FixedScan => "fixed_scan",
+            Self::Team => "manual",
+        }
+    }
+
+    /// Parses scoring mode.
+    /// "ranked_scan" -> ContestKind::RankedScan
+    pub fn from_sql(text: &str) -> Result<Self> {
+        Ok(match text {
+            "ranked_scan" => Self::RankedScan,
+            "fixed_scan" => Self::FixedScan,
+            "manual" => Self::Team,
+            other => return Err(Error::Invalid(format!("unknown scoring mode {other:?}"))),
+        })
+    }
+}
+
+wire_enum!(
+    RunState {
+        Pending = 0,
+        Running = 1,
+        Ended = 2,
+    }
+);
+
+impl RunState {
+    /// Parses run state.
+    /// "running" -> RunState::Running
+    pub fn from_sql(text: &str) -> Result<Self> {
+        Ok(match text {
+            "pending" => Self::Pending,
+            "running" => Self::Running,
+            "ended" => Self::Ended,
+            other => return Err(Error::Invalid(format!("unknown activity state {other:?}"))),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeamView {
+    pub id: i32,
+    pub name: String,
+    pub members: i32,
+}
+
+/// A contest and its single activity, as one item.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContestView {
+    pub id: i32,
+    pub activity_id: i32,
+    pub name: String,
+    pub description: Option<String>,
+    pub sort_order: i32,
+    pub kind: ContestKind,
+    /// Scan ladder for ranked scans, placement ladder for team contests.
+    pub ladder: Vec<LadderStep>,
+    pub fixed_points: Option<i32>,
+    pub default_points: i32,
+    pub planned_start_ms: Option<i64>,
+    pub state: RunState,
+    pub started_at_ms: Option<i64>,
+    pub ended_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageView {
+    pub id: i32,
+    pub name: String,
+    pub sort_order: i32,
+    pub grouping: Grouping,
+    pub block_size: Option<i32>,
+    pub teams: Vec<TeamView>,
+    pub contests: Vec<ContestView>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Schedule {
+    pub stages: Vec<StageView>,
+    pub current: Option<CurrentActivity>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageInput {
+    pub name: String,
+    pub sort_order: i32,
+    pub grouping: Grouping,
+    pub block_size: Option<i32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContestInput {
+    pub stage_id: i32,
+    pub name: String,
+    pub description: Option<String>,
+    pub sort_order: i32,
+    pub kind: ContestKind,
+    /// Points by position, 1st first.
+    pub ladder: Vec<i32>,
+    pub fixed_points: Option<i32>,
+    pub default_points: i32,
+    pub planned_start_ms: Option<i64>,
+}
+
+// ============================================================ participants
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Church {
+    pub id: i32,
+    pub name: String,
+    pub address: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChurchInput {
+    pub name: String,
+    pub address: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Participant {
+    pub id: i32,
+    pub number: i32,
+    pub first_name: String,
+    pub last_name: String,
+    pub age: Option<i32>,
+    pub church_id: Option<i32>,
+    pub active: bool,
+    pub total: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParticipantInput {
+    /// `None` on create assigns the next free number.
+    pub number: Option<i32>,
+    pub first_name: String,
+    pub last_name: String,
+    pub age: Option<i32>,
+    pub church_id: Option<i32>,
+    pub active: bool,
+}
+
+/// A CSV or XLSX file to import.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportRequest {
+    pub file_name: String,
+    #[serde(with = "serde_bytes_vec")]
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportResponse {
+    /// Rows imported. Zero whenever `errors` is not empty: an import is all
+    /// or nothing.
+    pub imported: i32,
+    /// Spanish messages, each naming its row.
+    pub errors: Vec<String>,
+}
+
+/// What goes on a participant's chip and QR code.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagResponse {
+    pub number: i32,
+    pub name: String,
+    /// The sealed payload to write to the NFC chip.
+    #[serde(with = "serde_bytes_vec")]
+    pub payload: Vec<u8>,
+    /// The same payload as text, for the QR code.
+    pub qr_text: String,
+}
+
+// =================================================================== users
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct User {
+    pub id: i32,
+    pub username: String,
+    pub first_name: String,
+    pub last_name: String,
+    pub role: Role,
+    pub active: bool,
+    pub permissions: Vec<Permission>,
+    pub has_access_code: bool,
+    /// Teams this staff member may enter results for, across all stages.
+    pub team_ids: Vec<i32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserInput {
+    pub username: String,
+    pub first_name: String,
+    pub last_name: String,
+    pub role: Role,
+    pub active: bool,
+    pub permissions: Vec<Permission>,
+    /// Set to change; `None` keeps the current one. Required on create.
+    pub password: Option<String>,
+    /// Set to change; `None` keeps the current one.
+    pub access_code: Option<String>,
+    pub team_ids: Vec<i32>,
+}
+
+// ============================================================= leaderboard
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaderRow {
+    pub rank: i32,
+    pub number: i32,
+    /// First name and last initial only [decision 12].
+    pub name: String,
+    pub total: i32,
+    pub won: i32,
+    pub lost: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Leaderboard {
+    pub rows: Vec<LeaderRow>,
+    pub participants: i32,
+}
+
+// ================================================================ generic
+
+/// Id of something just created.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    pub id: i32,
+}
+
+/// Body of any failed request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
-    /// Stable machine-readable token, for example `batch_too_large`.
+    /// Stable token for the client to branch on, e.g. `protocol_mismatch`.
     pub code: String,
+    /// Spanish text safe to show staff.
     pub message: String,
+}
+
+// ========================================================= byte codecs
+
+/// Serialize `[u8; 16]` as MessagePack `bin 8` (18 bytes on the wire) rather
+/// than as an array of 16 integers (up to 33 bytes).
+mod bytes16 {
+    use super::{Deserializer, Serializer, Visitor, de};
+
+    /// Writes 16 bytes.
+    /// [u8; 16] -> bin 8 (18 bytes)
+    pub fn serialize<S: Serializer>(value: &[u8; 16], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(value)
+    }
+
+    /// Reads 16 bytes.
+    /// bin 8 (18 bytes) -> [u8; 16]
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 16], D::Error> {
+        struct Sixteen;
+
+        impl<'de> Visitor<'de> for Sixteen {
+            type Value = [u8; 16];
+
+            /// Describes expected input.
+            /// -> "16 bytes"
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("exactly 16 bytes")
+            }
+
+            /// Accepts byte string.
+            /// b"...16 bytes" -> [u8; 16]
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                v.try_into().map_err(|_| E::invalid_length(v.len(), &self))
+            }
+
+            /// Accepts number array.
+            /// [1, 2, ...16 numbers] -> [u8; 16]
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = [0u8; 16];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(i, &self))?;
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_bytes(Sixteen)
+    }
+}
+
+/// Serialize `Vec<u8>` as MessagePack `bin`, not as an array of integers.
+mod serde_bytes_vec {
+    use super::{Deserializer, Serializer, Visitor, de};
+
+    /// Writes byte blob.
+    /// vec![1, 2, 3] -> bin [01 02 03]
+    #[allow(clippy::ptr_arg)] // serde's `with` passes `&Vec<u8>`
+    pub fn serialize<S: Serializer>(value: &Vec<u8>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(value)
+    }
+
+    /// Reads byte blob.
+    /// bin [01 02 03] -> vec![1, 2, 3]
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct Bytes;
+
+        impl<'de> Visitor<'de> for Bytes {
+            type Value = Vec<u8>;
+
+            /// Describes expected input.
+            /// -> "bytes"
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("bytes")
+            }
+
+            /// Accepts borrowed bytes.
+            /// &[1, 2, 3] -> vec![1, 2, 3]
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            /// Accepts owned bytes.
+            /// Vec[1, 2, 3] -> vec![1, 2, 3]
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            /// Accepts number array.
+            /// [1, 2, 3] -> vec![1, 2, 3]
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(b) = seq.next_element()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_byte_buf(Bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_scan() -> ScanRequest {
+        ScanRequest {
+            client_scan_id: crate::ids::new_client_scan_id(),
+            code: [0xab; 16],
+            source: Source::Nfc,
+            tapped_at_ms: 1_795_000_000_123,
+        }
+    }
+
+    #[test]
+    fn a_scan_batch_round_trips() {
+        let batch = ScanBatch {
+            scans: vec![sample_scan(), sample_scan()],
+        };
+        let bytes = encode("ScanBatch", &batch).unwrap();
+        assert_eq!(decode::<ScanBatch>("ScanBatch", &bytes).unwrap(), batch);
+    }
+
+    #[test]
+    fn a_response_round_trips() {
+        let resp = ScanBatchResponse {
+            results: vec![ScanResult {
+                client_scan_id: [7; 16],
+                status: ScanStatus::Ok,
+                participant_name: Some("Ana Gómez".into()),
+                activity_name: Some("Carrera".into()),
+                previous_total: Some(40),
+                points_awarded: Some(10),
+                new_total: Some(50),
+                position: Some(1),
+            }],
+            current: Some(CurrentActivity {
+                id: 3,
+                name: "Carrera".into(),
+                kind: ActivityKind::Scan,
+                stage_name: "Etapa 1".into(),
+                started_at_ms: 1_795_000_000_000,
+            }),
+            server_time_ms: 1_795_000_000_500,
+        };
+        let bytes = encode("ScanBatchResponse", &resp).unwrap();
+        assert_eq!(
+            decode::<ScanBatchResponse>("ScanBatchResponse", &bytes).unwrap(),
+            resp
+        );
+    }
+
+    #[test]
+    fn byte_vectors_travel_as_bin() {
+        let req = ImportRequest {
+            file_name: "a.csv".into(),
+            bytes: vec![200; 100],
+        };
+        let bytes = encode("ImportRequest", &req).unwrap();
+        // bin 8 header plus 100 bytes, not 100 two-byte integers.
+        assert!(bytes.len() < 115, "{} bytes", bytes.len());
+        assert_eq!(
+            decode::<ImportRequest>("ImportRequest", &bytes).unwrap(),
+            req
+        );
+    }
+
+    /// The plan promises a scan of about 45 bytes. Hold the code to it, so a
+    /// careless change to the encoding shows up here and not on a slow
+    /// connection at the venue.
+    #[test]
+    fn a_single_scan_stays_small() {
+        let batch = ScanBatch {
+            scans: vec![sample_scan()],
+        };
+        let bytes = encode("ScanBatch", &batch).unwrap();
+        assert!(
+            bytes.len() <= 50,
+            "one scan encoded to {} bytes; the budget is 50",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn no_field_names_cross_the_wire() {
+        let bytes = encode("ScanRequest", &sample_scan()).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("tapped_at"), "fields must go by position");
+    }
+
+    #[test]
+    fn a_short_id_is_refused() {
+        // A 3-byte bin where the 16-byte scan id belongs.
+        let broken = [0x94, 0xc4, 0x03, 1, 2, 3, 0xc4, 0x10];
+        assert!(decode::<ScanRequest>("ScanRequest", &broken).is_err());
+    }
+
+    #[test]
+    fn rubbish_is_an_error_not_a_panic() {
+        assert!(decode::<ScanBatch>("ScanBatch", &[0xc1, 0xff, 0x00]).is_err());
+    }
+
+    #[test]
+    fn every_sql_status_maps() {
+        for s in [
+            "ok",
+            "duplicate",
+            "already_processed",
+            "unknown_code",
+            "no_active_activity",
+        ] {
+            ScanStatus::from_sql(s).unwrap();
+        }
+        assert!(ScanStatus::from_sql("nonsense").is_err());
+        for p in Permission::ALL {
+            assert_eq!(Permission::from_sql(p.as_sql()).unwrap(), p);
+        }
+        for k in [
+            ContestKind::RankedScan,
+            ContestKind::FixedScan,
+            ContestKind::Team,
+        ] {
+            assert_eq!(ContestKind::from_sql(k.as_sql()).unwrap(), k);
+        }
+    }
+
+    // ------------------------------------------- the web panel's field lists
+
+    /// Field names of `T` in wire order, read from a named encoding.
+    fn fields<T: Serialize + Default>() -> Vec<String> {
+        let bytes = rmp_serde::to_vec_named(&T::default()).unwrap();
+        match rmpv::decode::read_value(&mut bytes.as_slice()).unwrap() {
+            rmpv::Value::Map(entries) => entries
+                .into_iter()
+                .map(|(k, _)| k.as_str().unwrap().to_owned())
+                .collect(),
+            other => panic!("expected a map, got {other:?}"),
+        }
+    }
+
+    /// The web panel encodes and decodes by position using the field lists
+    /// in `apps/web/src/wire-schema.json`. If a struct here changes and that
+    /// file does not, the panel would silently misread data. This test is
+    /// what stops that.
+    #[test]
+    fn the_web_panel_agrees_on_every_field_order() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../apps/web/src/wire-schema.json"
+        );
+        let text = std::fs::read_to_string(path).expect("apps/web/src/wire-schema.json");
+        let schema: std::collections::BTreeMap<String, Vec<String>> = serde_json_lite(&text);
+
+        let mut expected = std::collections::BTreeMap::new();
+        macro_rules! record {
+            ($($t:ident),+ $(,)?) => { $( expected.insert(stringify!($t).to_owned(), fields::<$t>()); )+ };
+        }
+        record!(
+            ScanRequest,
+            ScanBatch,
+            ScanResult,
+            ScanBatchResponse,
+            CurrentActivity,
+            ActivityStatus,
+            LoginRequest,
+            Me,
+            LoginResponse,
+            RosterEntry,
+            RosterResponse,
+            LadderStep,
+            AwardInfo,
+            TeamCard,
+            TeamBoard,
+            TeamAwardRequest,
+            TeamAwardResponse,
+            ControlResponse,
+            TeamView,
+            ContestView,
+            StageView,
+            Schedule,
+            StageInput,
+            ContestInput,
+            Church,
+            ChurchInput,
+            Participant,
+            ParticipantInput,
+            ImportRequest,
+            ImportResponse,
+            TagResponse,
+            User,
+            UserInput,
+            LeaderRow,
+            Leaderboard,
+            Saved,
+            ErrorBody,
+        );
+
+        let web: std::collections::BTreeMap<String, Vec<String>> = schema
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k,
+                    v.into_iter()
+                        .map(|f| f.split(':').next().unwrap().to_owned())
+                        .collect(),
+                )
+            })
+            .collect();
+
+        for (name, want) in &expected {
+            let got = web.get(name);
+            assert_eq!(
+                got,
+                Some(want),
+                "apps/web/src/wire-schema.json is out of date for {name}"
+            );
+        }
+        for name in web.keys() {
+            assert!(
+                expected.contains_key(name),
+                "wire-schema.json lists {name}, which is not a wire type"
+            );
+        }
+    }
+
+    /// Real encoded messages for the web panel's own test
+    /// (`apps/web/src/wire.test.ts`), which decodes each one and encodes it
+    /// back byte for byte. That proves the TypeScript codec, not just the
+    /// field lists. Regenerate with `PM_UPDATE_FIXTURES=1 cargo test`.
+    #[test]
+    #[allow(clippy::too_many_lines)] // sample data, one value per wire type
+    fn web_fixtures_are_current() {
+        fn fixture<T: Serialize>(name: &'static str, value: &T) -> serde_json::Value {
+            serde_json::json!({
+                "type": name,
+                "hex": crate::ids::to_hex(&encode(name, value).unwrap()),
+                "value": value,
+            })
+        }
+
+        let current = CurrentActivity {
+            id: 7,
+            name: "Carrera de relevos".into(),
+            kind: ActivityKind::Team,
+            stage_name: "Etapa 1".into(),
+            started_at_ms: 1_795_000_000_000,
+        };
+        let fixtures = serde_json::Value::Array(vec![
+            fixture(
+                "Schedule",
+                &Schedule {
+                    stages: vec![StageView {
+                        id: 1,
+                        name: "Etapa 1".into(),
+                        sort_order: 1,
+                        grouping: Grouping::Blocks,
+                        block_size: Some(20),
+                        teams: vec![TeamView {
+                            id: 3,
+                            name: "1–20".into(),
+                            members: 20,
+                        }],
+                        contests: vec![ContestView {
+                            id: 4,
+                            activity_id: 7,
+                            name: "Carrera de relevos".into(),
+                            description: None,
+                            sort_order: 1,
+                            kind: ContestKind::Team,
+                            ladder: vec![LadderStep {
+                                position: 1,
+                                points: 50,
+                            }],
+                            fixed_points: None,
+                            default_points: 1,
+                            planned_start_ms: Some(1_794_999_000_000),
+                            state: RunState::Running,
+                            started_at_ms: Some(1_795_000_000_000),
+                            ended_at_ms: None,
+                        }],
+                    }],
+                    current: Some(current.clone()),
+                },
+            ),
+            fixture(
+                "TeamBoard",
+                &TeamBoard {
+                    activity: Some(current),
+                    ladder: vec![
+                        LadderStep {
+                            position: 1,
+                            points: 50,
+                        },
+                        LadderStep {
+                            position: 2,
+                            points: 40,
+                        },
+                    ],
+                    teams: vec![
+                        TeamCard {
+                            team_id: 3,
+                            name: "1–20".into(),
+                            members: 20,
+                            award: None,
+                        },
+                        TeamCard {
+                            team_id: 4,
+                            name: "21–40".into(),
+                            members: 19,
+                            award: Some(AwardInfo {
+                                points: 50,
+                                position: Some(1),
+                                members: 19,
+                                by: "Ana Gómez".into(),
+                                at_ms: 1_795_000_100_000,
+                            }),
+                        },
+                    ],
+                },
+            ),
+            fixture(
+                "TagResponse",
+                &TagResponse {
+                    number: 27,
+                    name: "Ana Gómez".into(),
+                    payload: (0..46).collect(),
+                    qr_text: "UAE".into(),
+                },
+            ),
+            fixture(
+                "TeamAwardRequest",
+                &TeamAwardRequest {
+                    client_request_id: [9; 16],
+                    activity_id: 7,
+                    team_id: 3,
+                    position: None,
+                    points: Some(35),
+                },
+            ),
+            fixture(
+                "User",
+                &User {
+                    id: 2,
+                    username: "samuel".into(),
+                    first_name: "Samuel".into(),
+                    last_name: "Pérez".into(),
+                    role: Role::Staff,
+                    active: true,
+                    permissions: vec![Permission::Scan, Permission::ManageSchedule],
+                    has_access_code: true,
+                    team_ids: vec![3, 14],
+                },
+            ),
+            fixture(
+                "Leaderboard",
+                &Leaderboard {
+                    rows: vec![LeaderRow {
+                        rank: 1,
+                        number: 27,
+                        name: "Ana G.".into(),
+                        total: 140,
+                        won: 145,
+                        lost: 5,
+                    }],
+                    participants: 300,
+                },
+            ),
+        ]);
+
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../apps/web/src/wire-fixtures.json"
+        );
+        let text = serde_json::to_string_pretty(&fixtures).unwrap() + "\n";
+        if std::env::var_os("PM_UPDATE_FIXTURES").is_some() {
+            std::fs::write(path, &text).unwrap();
+        }
+        let on_disk = std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
+        assert_eq!(
+            on_disk, text,
+            "apps/web/src/wire-fixtures.json is stale; run PM_UPDATE_FIXTURES=1 cargo test"
+        );
+    }
+
+    /// A tiny reader for the schema file's shape, `{ "Name": ["a", "b"] }`,
+    /// so the core crate does not need a JSON dependency just for a test.
+    fn serde_json_lite(text: &str) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('"') {
+            rest = &rest[start + 1..];
+            let end = rest.find('"').expect("closing quote");
+            let key = rest[..end].to_owned();
+            rest = &rest[end + 1..];
+            let open = rest.find('[').expect("array for key");
+            let close = rest.find(']').expect("end of array");
+            let items = rest[open + 1..close]
+                .split(',')
+                .map(|s| s.trim().trim_matches('"').to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            out.insert(key, items);
+            rest = &rest[close + 1..];
+        }
+        out
+    }
 }

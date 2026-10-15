@@ -1,26 +1,17 @@
 import { defineConfig } from "vite";
+import { svelte } from "@sveltejs/vite-plugin-svelte";
 
+// The admin panel and public leaderboard. Served in a browser and wrapped
+// by the Tauri desktop app (apps/windows), which expects this port.
 export default defineConfig({
+  plugins: [svelte()],
   server: {
+    // Listen on the LAN too, so phones and other PCs can open the panel.
+    host: true,
     port: 5173,
-    headers: {
-      // Not required by the OPFS SyncAccessHandle pool VFS, which is why
-      // this app does not need SharedArrayBuffer. Kept as a comment rather
-      // than as headers so nobody adds a dependency that quietly needs
-      // cross-origin isolation and then finds it already enabled:
-      //   Cross-Origin-Opener-Policy: same-origin
-      //   Cross-Origin-Embedder-Policy: require-corp
-    },
+    strictPort: true,
   },
   build: {
     target: "es2022",
-  },
-  worker: {
-    format: "es",
-  },
-  optimizeDeps: {
-    // The wasm-pack output is generated at build time by `npm run wasm`.
-    // Pre-bundling it races that step.
-    exclude: ["./src/wasm/pm_wasm.js"],
   },
 });

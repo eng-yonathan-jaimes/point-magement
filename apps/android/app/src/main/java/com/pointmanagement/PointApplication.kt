@@ -1,57 +1,64 @@
 package com.pointmanagement
 
 import android.app.Application
-import com.pointmanagement.data.PointRepository
-import com.pointmanagement.data.SyncTransport
-import okhttp3.OkHttpClient
-import uniffi.pm_ffi.PointClient
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
+import com.pointmanagement.data.Api
+import com.pointmanagement.data.Controller
+import com.pointmanagement.data.SessionStore
+import com.pointmanagement.data.Sounds
+import uniffi.pm_ffi.ChipKeyInput
+import uniffi.pm_ffi.Scanner
 import java.io.File
-import java.util.concurrent.TimeUnit
 
 /**
- * Owns the single [PointClient] for the process.
- *
- * There is one local database and the Rust side serialises access to it, so
- * a second client would buy nothing and risk two WAL writers in one process.
+ * Owns the one [Controller] for the process, so the outbox has a single
+ * SQLite writer and the send loop survives screen rotations.
  */
 class PointApplication : Application() {
 
-    lateinit var repository: PointRepository
+    lateinit var controller: Controller
         private set
 
+    /**
+     * Sets up app.
+     * process start -> Controller ready
+     */
     override fun onCreate() {
         super.onCreate()
 
-        // filesDir, not external storage. SQLite in WAL mode needs locking
-        // primitives that are not reliable on external volumes, and the
-        // failure mode is a corrupt database rather than an error.
-        val database = File(filesDir, "point.db")
+        // filesDir, not external storage: SQLite in WAL mode needs locking
+        // that external volumes do not reliably provide.
+        val outbox = File(filesDir, "outbox.db")
+        val scanner = Scanner.open(outbox.absolutePath, chipKeys())
 
-        val client = PointClient.open(database.absolutePath)
-
-        val http = OkHttpClient.Builder()
-            // A till on a bad connection should fail and retry, not hang
-            // with the operator staring at a spinner.
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(30, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-
-        repository = PointRepository(
-            client = client,
-            transport = SyncTransport(http, BuildConfigCompat.serverUrl()),
+        controller = Controller(
+            scanner = scanner,
+            api = Api(BuildConfig.SERVER_URL),
+            store = SessionStore(this),
+            sounds = Sounds(),
         )
-    }
-}
 
-/**
- * Server URL, read from a build field when one is set.
- *
- * Kept behind a helper so the debug default does not leak into a release
- * build by being spelled inline at the call site.
- */
-object BuildConfigCompat {
-    fun serverUrl(): String =
-        System.getenv("PM_SERVER_URL") ?: "http://10.0.2.2:8080"
+        // Every time the app leaves the screen it locks, so a participant
+        // who picks up a staff phone cannot score themselves.
+        ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
+            /**
+             * Locks on background.
+             * app leaves screen -> controller.lock()
+             */
+            override fun onStop(owner: LifecycleOwner) = controller.lock()
+        })
+    }
+
+    /**
+     * Reads build key.
+     * CHIP_KEY "00ff...ab" -> [ChipKeyInput(v1, 32 bytes)]
+     */
+    private fun chipKeys(): List<ChipKeyInput> {
+        val hex = BuildConfig.CHIP_KEY
+        if (hex.length != 64) return emptyList()
+        val key = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        return listOf(ChipKeyInput(BuildConfig.CHIP_KEY_VERSION.toUByte(), key))
+    }
 }

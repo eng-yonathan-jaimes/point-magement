@@ -1,0 +1,108 @@
+erDiagram
+    church ||--o{ participant : "belongs to"
+    church ||--o{ app_user : "belongs to"
+    app_user ||--o{ user_permission : "has"
+    app_user ||--o{ point_audit : "recorded by"
+    participant ||--|| participant_score : "cached total"
+    participant ||--o{ point_audit : "receives"
+    stage ||--o{ team : "generates"
+    stage ||--o{ contest : "contains"
+    contest ||--o{ contest_points : "team ladder"
+    contest ||--o{ activity : "runs as"
+    activity ||--o{ activity_scan_points : "scan ladder"
+    activity ||--o{ point_audit : "during"
+    team ||--o{ point_audit : "for team"
+
+    church {
+        int id PK
+        varchar name
+        varchar address
+    }
+    app_user {
+        int id PK
+        varchar first_name
+        varchar last_name
+        int church_id FK
+        varchar username UK
+        text password_hash
+        enum role "admin | staff"
+        bool is_active
+        timestamptz created_at
+    }
+    user_permission {
+        int user_id PK,FK
+        enum permission PK "scan | register_participants | manual_points | manage_schedule"
+    }
+    participant {
+        int id PK
+        int participant_number UK "drives team maths"
+        varchar code UK "on NFC chip / QR"
+        varchar first_name
+        varchar last_name
+        int age
+        int church_id FK
+        int created_by FK
+        timestamptz created_at
+    }
+    participant_score {
+        int participant_id PK,FK
+        int total
+        int total_added
+        int total_subtracted
+        int last_added
+        int last_subtracted
+        timestamptz updated_at
+    }
+    stage {
+        int id PK
+        varchar name
+        enum grouping_mode "individual | blocks | last_digit | even_odd"
+        int block_size "blocks only"
+    }
+    team {
+        int id PK
+        int stage_id FK
+        varchar team_key "B0 / D3 / EVEN"
+        varchar name "1-20 / Ends in 3 / Even"
+    }
+    contest {
+        int id PK
+        int stage_id FK
+        varchar name
+        text description
+    }
+    contest_points {
+        int contest_id PK,FK
+        int position PK
+        int points
+    }
+    activity {
+        int id PK
+        int contest_id FK
+        varchar name
+        timestamptz start_at
+        timestamptz end_at
+        enum scoring_mode "ranked_scan | fixed_scan | manual"
+        int fixed_points
+        int default_points
+    }
+    activity_scan_points {
+        int activity_id PK,FK
+        int position PK
+        int points
+    }
+    point_audit {
+        bigint id PK
+        int participant_id FK
+        int activity_id FK "nullable"
+        int team_id FK "nullable"
+        int user_id FK
+        enum type "add | remove"
+        int points
+        enum source "nfc | qr | manual"
+        int scan_position
+        uuid client_scan_id UK
+        text reason
+        timestamptz scanned_at
+        timestamptz created_at
+    }

@@ -1,11 +1,24 @@
 //! Server entry point.
+//!
+//! ```text
+//! pm-server                      run the API
+//! pm-server create-admin USER    create the first admin; the password is
+//!                                read from PM_ADMIN_PASSWORD
+//! ```
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use axum::http::{HeaderName, Method, header};
+use pm_server::events::Hub;
 use pm_server::{AppState, Config, app};
+use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
+/// Starts the server.
+/// `pm-server` -> listening on :8080
 #[tokio::main]
 async fn main() -> Result<()> {
     init_tracing();
@@ -23,22 +36,99 @@ async fn main() -> Result<()> {
         .await
         .context("migrations failed")?;
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None => serve(config, db).await,
+        Some("create-admin") => {
+            let username = args
+                .get(1)
+                .context("usage: pm-server create-admin USERNAME")?;
+            create_admin(&db, username).await
+        }
+        Some(other) => bail!("unknown command {other:?}"),
+    }
+}
+
+/// Serves HTTP requests.
+/// (Config, PgPool) -> runs until Ctrl-C
+async fn serve(config: Config, db: PgPool) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(config.bind_addr)
         .await
         .with_context(|| format!("could not bind {}", config.bind_addr))?;
 
     tracing::info!(addr = %config.bind_addr, "listening");
 
-    let router = app(AppState { db }).layer(TraceLayer::new_for_http());
+    // The admin panel runs on another origin (a browser tab or the desktop
+    // app). Any origin is allowed because auth is a bearer token in a header,
+    // never a cookie, so a foreign page cannot ride on someone's session.
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::IF_NONE_MATCH,
+            HeaderName::from_static(pm_core::wire::PROTOCOL_HEADER),
+        ])
+        .expose_headers([
+            header::ETAG,
+            HeaderName::from_static(pm_core::wire::SERVER_TIME_HEADER),
+        ]);
 
+    let events = Hub::default();
+    let state = AppState {
+        db,
+        chip_keys: config.chip_keys.clone(),
+        session_days: config.session_days,
+        events: events.clone(),
+    };
+
+    // Brotli for large answers such as the leaderboard and the name list; it
+    // is the only codec compiled in (Cargo feature `compression-br`). The
+    // default predicate skips tiny bodies, where compression would only add
+    // bytes, so scan answers go out as they are.
+    let router = app(state)
+        .layer(CompressionLayer::new())
+        .layer(cors)
+        .layer(TraceLayer::new_for_http());
+
+    // Open event streams never end on their own; close them on shutdown or
+    // the graceful shutdown would wait for them forever.
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            events.close();
+        })
         .await
         .context("server error")?;
 
     Ok(())
 }
 
+/// Creates first admin.
+/// "admin" -> admin user row
+async fn create_admin(db: &PgPool, username: &str) -> Result<()> {
+    let password = std::env::var("PM_ADMIN_PASSWORD")
+        .context("set PM_ADMIN_PASSWORD to the new admin's password")?;
+    pm_core::secret::check_password(&password)?;
+    let hash = pm_core::secret::hash(&password)?;
+
+    sqlx::query(
+        "INSERT INTO app_user (first_name, last_name, username, password_hash, role)
+         VALUES ('Administrador', 'Principal', lower($1), $2, 'admin')",
+    )
+    .bind(username.trim())
+    .bind(hash)
+    .execute(db)
+    .await
+    .context("could not create the admin; does that username already exist?")?;
+
+    println!("Admin {username:?} created.");
+    Ok(())
+}
+
+/// Sets up logging.
+/// RUST_LOG=info -> log lines on stdout
 fn init_tracing() {
     tracing_subscriber::registry()
         .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
@@ -46,10 +136,8 @@ fn init_tracing() {
         .init();
 }
 
-/// Stop accepting new connections on Ctrl-C or SIGTERM and let in-flight
-/// pushes finish. A push holds the sequence lock, so killing one mid-flight
-/// would leave the next one waiting on a lock the dead transaction still
-/// nominally holds until Postgres notices.
+/// Waits for shutdown.
+/// Ctrl-C -> returns, requests finish
 async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()

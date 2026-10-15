@@ -1,0 +1,1147 @@
+//! The HTTP API, end to end: the real router, real MessagePack, real
+//! PostgreSQL. Each test gets a fresh database via `#[sqlx::test]`.
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Request, StatusCode, header};
+use http_body_util::BodyExt;
+use pm_core::chip::{ChipKey, Keyring};
+use pm_core::ids::{from_hex16, new_client_scan_id};
+use pm_core::wire::{
+    self, ActivityKind, ActivityStatus, AwardStatus, Church, ChurchInput, ContestInput,
+    ContestKind, ControlResponse, ControlStatus, ErrorBody, Grouping, ImportRequest,
+    ImportResponse, Leaderboard, LoginRequest, LoginResponse, Me, Participant, ParticipantInput,
+    Permission, Role, RosterResponse, RunState, Saved, ScanBatch, ScanBatchResponse, ScanRequest,
+    ScanStatus, Schedule, Source, StageInput, TagResponse, TeamAwardRequest, TeamAwardResponse,
+    TeamBoard, User, UserInput,
+};
+use pm_server::{AppState, app};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sqlx::PgPool;
+use tower::ServiceExt;
+
+const MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+const CHIP_KEY: [u8; 32] = [7; 32];
+
+// ---------------------------------------------------------------- harness
+
+fn keys() -> Keyring {
+    Keyring::new(vec![ChipKey::new(1, &CHIP_KEY).unwrap()])
+}
+
+fn router(pool: &PgPool) -> Router {
+    app(AppState {
+        db: pool.clone(),
+        chip_keys: keys(),
+        session_days: 7,
+        events: pm_server::events::Hub::default(),
+    })
+}
+
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn ok<T: DeserializeOwned>(self) -> T {
+        assert!(
+            self.status.is_success(),
+            "expected success, got {}: {:?}",
+            self.status,
+            wire::decode::<ErrorBody>("ErrorBody", &self.body).ok()
+        );
+        wire::decode("reply", &self.body).expect("decodable body")
+    }
+
+    fn error(self) -> (StatusCode, ErrorBody) {
+        (
+            self.status,
+            wire::decode("ErrorBody", &self.body).expect("error body"),
+        )
+    }
+}
+
+/// One client, optionally logged in.
+struct Client {
+    app: Router,
+    token: Option<String>,
+}
+
+impl Client {
+    fn new(pool: &PgPool) -> Self {
+        Self {
+            app: router(pool),
+            token: None,
+        }
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        extra: &[(&str, &str)],
+    ) -> Reply {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string());
+        if let Some(t) = &self.token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        for (k, v) in extra {
+            req = req.header(*k, *v);
+        }
+        let body = match body {
+            Some(b) => {
+                req = req.header(header::CONTENT_TYPE, wire::CONTENT_TYPE);
+                Body::from(b)
+            }
+            None => Body::empty(),
+        };
+        let resp = self
+            .app
+            .clone()
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        Reply {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    async fn get(&self, path: &str) -> Reply {
+        self.send("GET", path, None, &[]).await
+    }
+
+    async fn post<T: Serialize>(&self, path: &str, body: &T) -> Reply {
+        let bytes = wire::encode("request", body).unwrap();
+        self.send("POST", path, Some(bytes), &[]).await
+    }
+
+    async fn login(pool: &PgPool, username: &str, password: &str) -> Self {
+        let mut c = Self::new(pool);
+        let resp: LoginResponse = c
+            .post(
+                "/v1/auth/login",
+                &LoginRequest {
+                    username: username.into(),
+                    password: password.into(),
+                    device_label: "prueba".into(),
+                },
+            )
+            .await
+            .ok();
+        c.token = Some(resp.token);
+        c
+    }
+}
+
+/// An admin in a fresh database, logged in.
+async fn admin(pool: &PgPool) -> Client {
+    let hash = pm_core::secret::hash("clave-admin-1").unwrap();
+    sqlx::query(
+        "INSERT INTO app_user (first_name, last_name, username, password_hash, role)
+         VALUES ('Ada', 'Admin', 'admin', $1, 'admin')",
+    )
+    .bind(hash)
+    .execute(pool)
+    .await
+    .unwrap();
+    Client::login(pool, "admin", "clave-admin-1").await
+}
+
+fn person(first: &str, last: &str) -> ParticipantInput {
+    ParticipantInput {
+        number: None,
+        first_name: first.into(),
+        last_name: last.into(),
+        age: Some(12),
+        church_id: None,
+        active: true,
+    }
+}
+
+/// `n` participants numbered 1..=n.
+async fn people(admin: &Client, n: i32) {
+    for i in 1..=n {
+        admin
+            .post(
+                "/v1/participants",
+                &person(&format!("Nombre{i}"), &format!("Apellido{i}")),
+            )
+            .await
+            .ok::<Saved>();
+    }
+}
+
+async fn stage(admin: &Client, name: &str, grouping: Grouping, block: Option<i32>) -> i32 {
+    admin
+        .post(
+            "/v1/stages",
+            &StageInput {
+                name: name.into(),
+                sort_order: 0,
+                grouping,
+                block_size: block,
+            },
+        )
+        .await
+        .ok::<Saved>()
+        .id
+}
+
+async fn contest(
+    admin: &Client,
+    stage_id: i32,
+    name: &str,
+    kind: ContestKind,
+    ladder: &[i32],
+) -> ContestInput {
+    let input = ContestInput {
+        stage_id,
+        name: name.into(),
+        description: None,
+        sort_order: 0,
+        kind,
+        ladder: ladder.to_vec(),
+        fixed_points: (kind == ContestKind::FixedScan).then_some(5),
+        default_points: 1,
+        planned_start_ms: None,
+    };
+    admin.post("/v1/contests", &input).await.ok::<Saved>();
+    input
+}
+
+/// The activity id of the contest with this name.
+async fn activity_of(admin: &Client, name: &str) -> i32 {
+    let s: Schedule = admin.get("/v1/schedule").await.ok();
+    s.stages
+        .iter()
+        .flat_map(|st| &st.contests)
+        .find(|c| c.name == name)
+        .map(|c| c.activity_id)
+        .expect("contest exists")
+}
+
+async fn code_of(pool: &PgPool, number: i32) -> [u8; 16] {
+    let hex: String =
+        sqlx::query_scalar("SELECT code FROM participant WHERE participant_number = $1")
+            .bind(number)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    from_hex16(&hex).unwrap()
+}
+
+fn tap(code: [u8; 16]) -> ScanRequest {
+    ScanRequest {
+        client_scan_id: new_client_scan_id(),
+        code,
+        source: Source::Nfc,
+        tapped_at_ms: now_ms(),
+    }
+}
+
+fn now_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+// ------------------------------------------------------------ protocol
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn a_client_on_another_protocol_version_is_told_to_update(pool: PgPool) {
+    let c = Client::new(&pool);
+    let req = Request::builder()
+        .uri("/v1/leaderboard")
+        .header(wire::PROTOCOL_HEADER, "999")
+        .body(Body::empty())
+        .unwrap();
+    let resp = c.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UPGRADE_REQUIRED);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let err: ErrorBody = wire::decode("ErrorBody", &body).unwrap();
+    assert_eq!(err.message, "Actualice la aplicación");
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn every_answer_carries_the_server_clock(pool: PgPool) {
+    let c = Client::new(&pool);
+    let reply = c.get("/v1/leaderboard").await;
+    let stamped: i64 = reply.headers[wire::SERVER_TIME_HEADER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((stamped - now_ms()).abs() < 5_000);
+}
+
+// ---------------------------------------------------------------- login
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn login_me_and_logout(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let me: Me = admin.get("/v1/auth/me").await.ok();
+    assert_eq!(me.display_name, "Ada Admin");
+    assert_eq!(me.role, Role::Admin);
+
+    admin.post("/v1/auth/logout", &()).await.ok::<()>();
+    assert_eq!(
+        admin.get("/v1/auth/me").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn a_wrong_password_and_an_unknown_user_look_the_same(pool: PgPool) {
+    admin(&pool).await;
+    let c = Client::new(&pool);
+    for (user, pass) in [("admin", "incorrecta"), ("nadie", "clave-admin-1")] {
+        let (status, err) = c
+            .post(
+                "/v1/auth/login",
+                &LoginRequest {
+                    username: user.into(),
+                    password: pass.into(),
+                    device_label: String::new(),
+                },
+            )
+            .await
+            .error();
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "bad_login");
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn endpoints_need_a_session(pool: PgPool) {
+    let c = Client::new(&pool);
+    assert_eq!(
+        c.get("/v1/participants").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(c.get("/v1/schedule").await.status, StatusCode::UNAUTHORIZED);
+}
+
+// ----------------------------------------------------------------- users
+
+fn staff_input(username: &str, teams: Vec<i32>) -> UserInput {
+    UserInput {
+        username: username.into(),
+        first_name: "Samuel".into(),
+        last_name: "Staff".into(),
+        role: Role::Staff,
+        active: true,
+        permissions: vec![Permission::Scan],
+        password: Some("clave-staff-1".into()),
+        access_code: Some("2468".into()),
+        team_ids: teams,
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn a_new_staff_member_can_log_in_and_unlock_offline(pool: PgPool) {
+    let admin = admin(&pool).await;
+    admin
+        .post("/v1/users", &staff_input("Samuel", vec![]))
+        .await
+        .ok::<Saved>();
+
+    // Usernames are case-insensitive.
+    let staff = Client::login(&pool, "SAMUEL", "clave-staff-1").await;
+    let me: Me = staff.get("/v1/auth/me").await.ok();
+    assert_eq!(me.role, Role::Staff);
+    assert_eq!(me.permissions, vec![Permission::Scan]);
+
+    // The phone checks the access code against this hash with no signal.
+    let hash = me.access_code_hash.expect("access code set");
+    assert!(pm_core::secret::verify("2468", &hash));
+    assert!(!pm_core::secret::verify("1357", &hash));
+
+    // Staff cannot manage users.
+    assert_eq!(staff.get("/v1/users").await.status, StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn a_new_password_logs_the_person_out_everywhere(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let id = admin
+        .post("/v1/users", &staff_input("sam", vec![]))
+        .await
+        .ok::<Saved>()
+        .id;
+    let phone = Client::login(&pool, "sam", "clave-staff-1").await;
+    assert!(phone.get("/v1/auth/me").await.status.is_success());
+
+    let mut changed = staff_input("sam", vec![]);
+    changed.password = Some("otra-clave-9".into());
+    changed.access_code = None;
+    admin
+        .post(&format!("/v1/users/{id}"), &changed)
+        .await
+        .ok::<Saved>();
+
+    assert_eq!(
+        phone.get("/v1/auth/me").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    Client::login(&pool, "sam", "otra-clave-9").await;
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn an_admin_cannot_remove_their_own_access(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let users: Vec<User> = admin.get("/v1/users").await.ok();
+    let me = &users[0];
+    let (status, _) = admin
+        .post(
+            &format!("/v1/users/{}", me.id),
+            &UserInput {
+                username: me.username.clone(),
+                first_name: me.first_name.clone(),
+                last_name: me.last_name.clone(),
+                role: Role::Staff,
+                active: true,
+                permissions: vec![],
+                password: None,
+                access_code: None,
+                team_ids: vec![],
+            },
+        )
+        .await
+        .error();
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+// ---------------------------------------------------------- participants
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn participants_get_the_next_number_and_a_working_tag(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let church = admin
+        .post(
+            "/v1/churches",
+            &ChurchInput {
+                name: "Central".into(),
+                address: None,
+            },
+        )
+        .await
+        .ok::<Saved>()
+        .id;
+
+    let mut ana = person("Ana", "Gómez");
+    ana.church_id = Some(church);
+    admin.post("/v1/participants", &ana).await.ok::<Saved>();
+    admin
+        .post("/v1/participants", &person("Luis", "Pérez"))
+        .await
+        .ok::<Saved>();
+
+    let list: Vec<Participant> = admin.get("/v1/participants").await.ok();
+    assert_eq!(
+        list.iter().map(|p| p.number).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(list[0].church_id, Some(church));
+    assert_eq!(list[0].age, Some(12));
+
+    // The tag opens, with the phone's key, to the code stored for #1.
+    let tag: TagResponse = admin.get("/v1/participants/by-number/1/tag").await.ok();
+    assert_eq!(tag.name, "Ana Gómez");
+    assert_eq!(keys().open(&tag.payload).unwrap(), code_of(&pool, 1).await);
+    assert_eq!(
+        keys().open_qr(&tag.qr_text).unwrap(),
+        code_of(&pool, 1).await
+    );
+
+    // A taken number is refused in Spanish.
+    let mut dup = person("Otra", "Persona");
+    dup.number = Some(2);
+    let (status, err) = admin.post("/v1/participants", &dup).await.error();
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(err.message.contains("número"), "{}", err.message);
+
+    let churches: Vec<Church> = admin.get("/v1/churches").await.ok();
+    assert_eq!(churches.len(), 1);
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn a_bad_import_saves_nothing_and_names_every_row(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let csv = "Número;Nombre;Apellido;Edad;Iglesia\n1;Ana;Gómez;12;Central\n1;Luis;Pérez;11;Central\n;;Sin;10;\n";
+    let resp: ImportResponse = admin
+        .post(
+            "/v1/participants/import",
+            &ImportRequest {
+                file_name: "lista.csv".into(),
+                bytes: csv.as_bytes().to_vec(),
+            },
+        )
+        .await
+        .ok();
+    assert_eq!(resp.imported, 0);
+    assert_eq!(resp.errors.len(), 2, "{:?}", resp.errors);
+    let list: Vec<Participant> = admin.get("/v1/participants").await.ok();
+    assert!(list.is_empty(), "all or nothing");
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn an_excel_file_imports_with_churches(pool: PgPool) {
+    let admin = admin(&pool).await;
+
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let sheet = book.add_worksheet();
+    for (col, head) in ["Nombre", "Apellido", "Número", "Iglesia"]
+        .iter()
+        .enumerate()
+    {
+        sheet
+            .write_string(0, u16::try_from(col).unwrap(), *head)
+            .unwrap();
+    }
+    let rows = [
+        ("Ana", "Gómez", 5.0, "Central"),
+        ("Luis", "Pérez", 6.0, "central"),
+        ("Eva", "Ruiz", 7.0, "Norte"),
+    ];
+    for (i, (first, last, number, church)) in rows.iter().enumerate() {
+        let r = u32::try_from(i).unwrap() + 1;
+        sheet.write_string(r, 0, *first).unwrap();
+        sheet.write_string(r, 1, *last).unwrap();
+        sheet.write_number(r, 2, *number).unwrap();
+        sheet.write_string(r, 3, *church).unwrap();
+    }
+    let bytes = book.save_to_buffer().unwrap();
+
+    let resp: ImportResponse = admin
+        .post(
+            "/v1/participants/import",
+            &ImportRequest {
+                file_name: "Participantes.XLSX".into(),
+                bytes,
+            },
+        )
+        .await
+        .ok();
+    assert_eq!(
+        (resp.imported, resp.errors.len()),
+        (3, 0),
+        "{:?}",
+        resp.errors
+    );
+
+    let list: Vec<Participant> = admin.get("/v1/participants").await.ok();
+    assert_eq!(
+        list.iter().map(|p| p.number).collect::<Vec<_>>(),
+        vec![5, 6, 7]
+    );
+    let churches: Vec<Church> = admin.get("/v1/churches").await.ok();
+    assert_eq!(
+        churches.len(),
+        2,
+        "\"Central\" and \"central\" are one church"
+    );
+}
+
+// ------------------------------------------------------------- schedule
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn the_schedule_shows_stages_teams_and_contests(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 45).await;
+    let s1 = stage(&admin, "Etapa 1", Grouping::Blocks, Some(20)).await;
+    stage(&admin, "Etapa 2", Grouping::LastDigit, None).await;
+    contest(&admin, s1, "Carrera", ContestKind::Team, &[50, 40, 30]).await;
+
+    let s: Schedule = admin.get("/v1/schedule").await.ok();
+    assert_eq!(s.stages.len(), 2);
+    let names: Vec<_> = s.stages[0]
+        .teams
+        .iter()
+        .map(|t| (t.name.as_str(), t.members))
+        .collect();
+    assert_eq!(names, vec![("1–20", 20), ("21–40", 20), ("41–60", 5)]);
+    assert_eq!(s.stages[1].teams.len(), 10);
+
+    let c = &s.stages[0].contests[0];
+    assert_eq!((c.kind, c.state), (ContestKind::Team, RunState::Pending));
+    assert_eq!(
+        c.ladder.iter().map(|l| l.points).collect::<Vec<_>>(),
+        vec![50, 40, 30]
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn scoring_is_locked_once_an_activity_starts(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let s1 = stage(&admin, "Etapa 1", Grouping::EvenOdd, None).await;
+    let mut input = contest(&admin, s1, "Quiz", ContestKind::Team, &[50, 40]).await;
+    let s: Schedule = admin.get("/v1/schedule").await.ok();
+    let contest_id = s.stages[0].contests[0].id;
+    let activity = s.stages[0].contests[0].activity_id;
+
+    input.ladder = vec![60, 40];
+    admin
+        .post(&format!("/v1/contests/{contest_id}"), &input)
+        .await
+        .ok::<Saved>();
+
+    admin
+        .post(&format!("/v1/activities/{activity}/start"), &())
+        .await
+        .ok::<ControlResponse>();
+
+    input.ladder = vec![100, 40];
+    let (status, _) = admin
+        .post(&format!("/v1/contests/{contest_id}"), &input)
+        .await
+        .error();
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Renaming is still fine.
+    input.ladder = vec![60, 40];
+    input.name = "Quiz bíblico".into();
+    admin
+        .post(&format!("/v1/contests/{contest_id}"), &input)
+        .await
+        .ok::<Saved>();
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn the_admin_can_reset_or_delete_even_after_points(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 25).await;
+    let draft = stage(&admin, "Borrador", Grouping::Blocks, Some(20)).await;
+    contest(&admin, draft, "Prueba", ContestKind::Team, &[50]).await;
+    let used = stage(&admin, "Etapa 1", Grouping::Blocks, Some(20)).await;
+    contest(&admin, used, "Carrera", ContestKind::Team, &[50]).await;
+    contest(&admin, used, "Sobra", ContestKind::Team, &[50]).await;
+    let race = activity_of(&admin, "Carrera").await;
+
+    let mut helper = staff_input("ayudante", vec![]);
+    helper.permissions = vec![Permission::ManageSchedule];
+    admin.post("/v1/users", &helper).await.ok::<Saved>();
+    let staff = Client::login(&pool, "ayudante", "clave-staff-1").await;
+
+    let s: Schedule = admin.get("/v1/schedule").await.ok();
+    let id_of = |name: &str| {
+        s.stages
+            .iter()
+            .flat_map(|st| &st.contests)
+            .find(|c| c.name == name)
+            .unwrap()
+            .id
+    };
+    let t1_20 = s.stages[1].teams[0].id;
+    let total_of_1 = || async {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT ps.total FROM participant_score ps
+               JOIN participant p ON p.id = ps.participant_id WHERE p.participant_number = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let run_and_award = || async {
+        admin
+            .post(&format!("/v1/activities/{race}/start"), &())
+            .await
+            .ok::<ControlResponse>();
+        let award = TeamAwardRequest {
+            client_request_id: new_client_scan_id(),
+            activity_id: race,
+            team_id: t1_20,
+            position: Some(1),
+            points: None,
+        };
+        let r: TeamAwardResponse = admin.post("/v1/team-awards", &award).await.ok();
+        assert_eq!(r.status, AwardStatus::Ok);
+    };
+
+    // A contest that never ran goes for anyone who manages the schedule.
+    staff
+        .post(&format!("/v1/contests/{}/delete", id_of("Sobra")), &())
+        .await
+        .ok::<Saved>();
+
+    // 1–20 win the race by mistake.
+    run_and_award().await;
+    assert_eq!(total_of_1().await, 50);
+
+    // Only the admin can take back points, by reset or by delete.
+    let (status, _) = staff
+        .post(&format!("/v1/contests/{}/delete", id_of("Carrera")), &())
+        .await
+        .error();
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = staff
+        .post(&format!("/v1/activities/{race}/reset"), &())
+        .await
+        .error();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Reset: back to "not started", points gone, ready to start for real.
+    admin
+        .post(&format!("/v1/activities/{race}/reset"), &())
+        .await
+        .ok::<Saved>();
+    assert_eq!(total_of_1().await, 0);
+    let s: Schedule = admin.get("/v1/schedule").await.ok();
+    assert_eq!(s.stages[1].contests[0].state, RunState::Pending);
+    assert!(
+        s.current.is_none(),
+        "nothing runs until the admin starts it"
+    );
+
+    // It can run again, and be deleted outright with its points.
+    run_and_award().await;
+    assert_eq!(total_of_1().await, 50);
+    admin
+        .post(&format!("/v1/contests/{}/delete", id_of("Carrera")), &())
+        .await
+        .ok::<Saved>();
+    assert_eq!(total_of_1().await, 0);
+
+    // Whole stages go too, with their teams and contests.
+    admin
+        .post(&format!("/v1/stages/{draft}/delete"), &())
+        .await
+        .ok::<Saved>();
+    admin
+        .post(&format!("/v1/stages/{used}/delete"), &())
+        .await
+        .ok::<Saved>();
+    let s: Schedule = admin.get("/v1/schedule").await.ok();
+    assert!(s.stages.is_empty());
+    let teams: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM team")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(teams, 0);
+
+    let (status, _) = admin
+        .post(&format!("/v1/stages/{draft}/delete"), &())
+        .await
+        .error();
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let problems: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM check_invariants()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(problems, 0);
+}
+
+// ------------------------------------------------------- live and scans
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn a_scan_activity_runs_end_to_end(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 5).await;
+    let s1 = stage(&admin, "Etapa 1", Grouping::Individual, None).await;
+    contest(&admin, s1, "Carrera", ContestKind::RankedScan, &[10, 9]).await;
+    let activity = activity_of(&admin, "Carrera").await;
+
+    // Nothing running yet: "not modified" when the phone already knows.
+    let first = admin.get("/v1/activity/current").await;
+    let etag = first.headers[header::ETAG].to_str().unwrap().to_owned();
+    assert!(first.ok::<ActivityStatus>().current.is_none());
+    let again = admin
+        .send(
+            "GET",
+            "/v1/activity/current",
+            None,
+            &[("if-none-match", &etag)],
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::NOT_MODIFIED);
+    assert!(again.body.is_empty(), "no body on a slow connection");
+
+    let started: ControlResponse = admin
+        .post(&format!("/v1/activities/{activity}/start"), &())
+        .await
+        .ok();
+    assert_eq!(started.status, ControlStatus::Ok);
+    let current = started.current.unwrap();
+    assert_eq!((current.id, current.kind), (activity, ActivityKind::Scan));
+
+    // The phone's cached tag has changed, so it gets a full answer.
+    let changed = admin
+        .send(
+            "GET",
+            "/v1/activity/current",
+            None,
+            &[("if-none-match", &etag)],
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK);
+
+    let a = tap(code_of(&pool, 1).await);
+    let b = tap(code_of(&pool, 2).await);
+    let batch = ScanBatch {
+        scans: vec![a.clone(), b],
+    };
+    let resp: ScanBatchResponse = admin.post("/v1/scans", &batch).await.ok();
+    let got: Vec<_> = resp
+        .results
+        .iter()
+        .map(|r| (r.status, r.points_awarded, r.position))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (ScanStatus::Ok, Some(10), Some(1)),
+            (ScanStatus::Ok, Some(9), Some(2))
+        ]
+    );
+    assert_eq!(
+        resp.results[0].participant_name.as_deref(),
+        Some("Nombre1 Apellido1")
+    );
+    assert_eq!(resp.current.unwrap().id, activity);
+
+    // A retry of a lost answer repeats it; a second shirt read adds nothing.
+    let retry: ScanBatchResponse = admin
+        .post(
+            "/v1/scans",
+            &ScanBatch {
+                scans: vec![a.clone()],
+            },
+        )
+        .await
+        .ok();
+    assert_eq!(retry.results[0].status, ScanStatus::AlreadyProcessed);
+    assert_eq!(retry.results[0].points_awarded, Some(10));
+    let second = ScanRequest {
+        client_scan_id: new_client_scan_id(),
+        ..a
+    };
+    let dup: ScanBatchResponse = admin
+        .post(
+            "/v1/scans",
+            &ScanBatch {
+                scans: vec![second],
+            },
+        )
+        .await
+        .ok();
+    assert_eq!(dup.results[0].status, ScanStatus::Duplicate);
+
+    let ended: ControlResponse = admin
+        .post(&format!("/v1/activities/{activity}/end"), &())
+        .await
+        .ok();
+    assert_eq!(ended.status, ControlStatus::Ok);
+    assert!(ended.current.is_none());
+
+    let late = tap(code_of(&pool, 3).await);
+    let resp: ScanBatchResponse = admin
+        .post("/v1/scans", &ScanBatch { scans: vec![late] })
+        .await
+        .ok();
+    assert_eq!(resp.results[0].status, ScanStatus::NoActiveActivity);
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn staff_without_the_scan_permission_cannot_scan(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let mut input = staff_input("sin_scan", vec![]);
+    input.permissions = vec![];
+    admin.post("/v1/users", &input).await.ok::<Saved>();
+    let staff = Client::login(&pool, "sin_scan", "clave-staff-1").await;
+    let reply = staff.post("/v1/scans", &ScanBatch { scans: vec![] }).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        staff.post("/v1/activities/1/start", &()).await.status,
+        StatusCode::FORBIDDEN
+    );
+}
+
+// ----------------------------------------------------------- team results
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn staff_enter_results_only_for_their_teams(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 40).await;
+    let s1 = stage(&admin, "Etapa 1", Grouping::Blocks, Some(20)).await;
+    contest(&admin, s1, "Carrera", ContestKind::Team, &[50, 40]).await;
+    let activity = activity_of(&admin, "Carrera").await;
+
+    let s: Schedule = admin.get("/v1/schedule").await.ok();
+    let (b0, b1) = (s.stages[0].teams[0].id, s.stages[0].teams[1].id);
+    admin
+        .post("/v1/users", &staff_input("ayudante", vec![b0]))
+        .await
+        .ok::<Saved>();
+    let staff = Client::login(&pool, "ayudante", "clave-staff-1").await;
+
+    // Before the activity starts there is nothing to show.
+    let board: TeamBoard = staff.get("/v1/teams/board").await.ok();
+    assert!(board.activity.is_none() && board.teams.is_empty());
+
+    admin
+        .post(&format!("/v1/activities/{activity}/start"), &())
+        .await
+        .ok::<ControlResponse>();
+
+    let board: TeamBoard = staff.get("/v1/teams/board").await.ok();
+    assert_eq!(board.teams.len(), 1, "only the assigned team");
+    assert_eq!(
+        (board.teams[0].name.as_str(), board.teams[0].members),
+        ("1–20", 20)
+    );
+    assert_eq!(board.ladder.len(), 2);
+
+    let award = |team_id, position| TeamAwardRequest {
+        client_request_id: new_client_scan_id(),
+        activity_id: activity,
+        team_id,
+        position: Some(position),
+        points: None,
+    };
+
+    let first: TeamAwardResponse = staff.post("/v1/team-awards", &award(b0, 1)).await.ok();
+    assert_eq!(first.status, AwardStatus::Ok);
+    let info = first.award.unwrap();
+    assert_eq!(
+        (info.points, info.members, info.by.as_str()),
+        (50, 20, "Samuel Staff")
+    );
+
+    let again: TeamAwardResponse = staff.post("/v1/team-awards", &award(b0, 2)).await.ok();
+    assert_eq!(again.status, AwardStatus::AlreadyAwarded);
+    let other: TeamAwardResponse = staff.post("/v1/team-awards", &award(b1, 2)).await.ok();
+    assert_eq!(other.status, AwardStatus::NotAssigned);
+
+    // The admin sees every team, including which already has a result.
+    let board: TeamBoard = admin.get("/v1/teams/board").await.ok();
+    assert_eq!(board.teams.len(), 2);
+    assert_eq!(board.teams[0].award.as_ref().map(|a| a.points), Some(50));
+    assert!(board.teams[1].award.is_none());
+
+    let list: Vec<Participant> = admin.get("/v1/participants").await.ok();
+    assert!(
+        list.iter()
+            .filter(|p| p.number <= 20)
+            .all(|p| p.total == 50)
+    );
+    assert!(list.iter().filter(|p| p.number > 20).all(|p| p.total == 0));
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn neither_or_both_point_choices_are_refused(pool: PgPool) {
+    let admin = admin(&pool).await;
+    for (position, points) in [(None, None), (Some(1), Some(5))] {
+        let (status, err) = admin
+            .post(
+                "/v1/team-awards",
+                &TeamAwardRequest {
+                    client_request_id: new_client_scan_id(),
+                    activity_id: 1,
+                    team_id: 1,
+                    position,
+                    points,
+                },
+            )
+            .await
+            .error();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("puesto"));
+    }
+}
+
+// ------------------------------------------------------ roster, leaderboard
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn the_roster_sends_only_what_changed(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 3).await;
+
+    // Pretend everyone was registered ten minutes ago, well outside the
+    // one-minute overlap each sync re-sends. The trigger that stamps edits
+    // is paused so the back-dating sticks.
+    sqlx::query("ALTER TABLE participant DISABLE TRIGGER participant_touch")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE participant SET updated_at = now() - interval '10 minutes'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE participant ENABLE TRIGGER participant_touch")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let full: RosterResponse = admin.get("/v1/roster").await.ok();
+    assert_eq!(full.entries.len(), 3);
+    assert_eq!(full.entries[0].code, code_of(&pool, 1).await);
+
+    let nothing: RosterResponse = admin
+        .get(&format!("/v1/roster?since={}", full.version))
+        .await
+        .ok();
+    assert!(nothing.entries.is_empty(), "nothing changed recently");
+    assert!(
+        nothing.version >= full.version,
+        "the version never goes backwards"
+    );
+
+    let list: Vec<Participant> = admin.get("/v1/participants").await.ok();
+    let mut renamed = person("Renombrada", "Apellido2");
+    renamed.number = Some(2);
+    admin
+        .post(&format!("/v1/participants/{}", list[1].id), &renamed)
+        .await
+        .ok::<Saved>();
+
+    let delta: RosterResponse = admin
+        .get(&format!("/v1/roster?since={}", full.version))
+        .await
+        .ok();
+    assert_eq!(delta.entries.len(), 1);
+    assert_eq!(delta.entries[0].name, "Renombrada Apellido2");
+    assert!(delta.version >= full.version);
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn the_public_leaderboard_needs_no_login_and_hides_surnames(pool: PgPool) {
+    let admin = admin(&pool).await;
+    admin
+        .post("/v1/participants", &person("Ana", "Gómez"))
+        .await
+        .ok::<Saved>();
+
+    let public = Client::new(&pool);
+    let first = public.get("/v1/leaderboard").await;
+    let etag = first.headers[header::ETAG].to_str().unwrap().to_owned();
+    let board: Leaderboard = first.ok();
+    assert_eq!(board.participants, 1);
+    assert_eq!(
+        (board.rows[0].number, board.rows[0].name.as_str()),
+        (1, "Ana G.")
+    );
+
+    let unchanged = public
+        .send("GET", "/v1/leaderboard", None, &[("if-none-match", &etag)])
+        .await;
+    assert_eq!(unchanged.status, StatusCode::NOT_MODIFIED);
+
+    let found: Leaderboard = public.get("/v1/leaderboard?search=an").await.ok();
+    assert_eq!(found.rows.len(), 1);
+    let none: Leaderboard = public.get("/v1/leaderboard?search=zzz").await.ok();
+    assert!(none.rows.is_empty());
+}
+
+// ------------------------------------------------------------ live events
+
+/// One open `/v1/events` stream, read event by event.
+struct Events {
+    body: Body,
+    buf: String,
+}
+
+impl Events {
+    async fn open(client: &Client, logged_in: bool) -> Self {
+        let mut req = Request::builder()
+            .uri("/v1/events")
+            .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string());
+        if let (true, Some(t)) = (logged_in, &client.token) {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        let resp = client
+            .app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        Self {
+            body: resp.into_body(),
+            buf: String::new(),
+        }
+    }
+
+    /// The next event's name and data, skipping keep-alive comments.
+    async fn next(&mut self) -> (String, String) {
+        loop {
+            if let Some(end) = self.buf.find("\n\n") {
+                let block: String = self.buf.drain(..end + 2).collect();
+                let field = |name: &str| {
+                    block
+                        .lines()
+                        .find_map(|l| l.strip_prefix(name))
+                        .map(|v| v.trim().to_owned())
+                };
+                if let Some(event) = field("event:") {
+                    return (event, field("data:").unwrap_or_default());
+                }
+                continue;
+            }
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), self.body.frame())
+                .await
+                .expect("an event within 5 s")
+                .expect("the stream stays open")
+                .unwrap();
+            if let Ok(bytes) = frame.into_data() {
+                self.buf.push_str(std::str::from_utf8(&bytes).unwrap());
+            }
+        }
+    }
+}
+
+/// Open screens hear about a change the moment it commits, so nobody has to
+/// reload. An anonymous stream, the public leaderboard, hears only scores.
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn changes_reach_every_open_stream(pool: PgPool) {
+    let admin = admin(&pool).await;
+    let mut staff = Events::open(&admin, true).await;
+    let mut public = Events::open(&admin, false).await;
+    assert_eq!(staff.next().await.0, "ready");
+    assert_eq!(public.next().await.0, "ready");
+
+    admin
+        .post(
+            "/v1/churches",
+            &ChurchInput {
+                name: "Central".into(),
+                address: None,
+            },
+        )
+        .await
+        .ok::<Saved>();
+    let change = |topic: &str| ("change".to_owned(), topic.to_owned());
+    assert_eq!(staff.next().await, change("churches"));
+    assert_eq!(staff.next().await, change("participants"));
+
+    admin
+        .post("/v1/participants", &person("Ana", "Gómez"))
+        .await
+        .ok::<Saved>();
+    assert_eq!(
+        public.next().await,
+        change("scores"),
+        "churches and participants are not for anonymous eyes"
+    );
+}

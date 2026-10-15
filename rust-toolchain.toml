@@ -2,7 +2,6 @@
 channel = "1.98.1"
 components = ["rustfmt", "clippy", "rust-src"]
 targets = [
-    "wasm32-unknown-unknown",
     "aarch64-linux-android",
     "armv7-linux-androideabi",
     "x86_64-linux-android",

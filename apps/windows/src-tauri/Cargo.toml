@@ -20,9 +20,5 @@ crate-type = ["staticlib", "cdylib", "lib"]
 tauri-build = { version = "2.6.3", features = ["codegen"] }
 
 [dependencies]
-pm-core = { path = "../../../crates/core" }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2"] }
-serde = { version = "1.0.229", features = ["derive"] }
-tauri = "2.11.6"
+tauri = { version = "2.11.6", features = [] }
 tauri-plugin-opener = "2.5.5"
-thiserror = "2.0.20"
