@@ -595,6 +595,12 @@ activity:
 - Pass criteria: every invariant holds, and p95 latency stays under 300 ms on
   the target VPS.
 
+**Result, 2026-10-15, on a development PC** (`loadtest`, release build): 20
+phones for 60 s gave p95 25 ms over 2,327 requests; 50 phones for 90 s gave p95
+28 ms (max 535 ms) over 8,614 requests, 800 participants counted once each,
+16,263 repeats and 350 retries handled, places 1 to 800 without gaps, and
+every invariant held. To repeat on the VPS once it exists.
+
 ### Android
 
 - Instrumented tests for the outbox under airplane-mode toggles, process death

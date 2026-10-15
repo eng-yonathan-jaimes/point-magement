@@ -10,7 +10,7 @@ use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use pm_core::wire::{ChurchStanding, EventSummary};
 use rust_xlsxwriter::{ExcelDateTime, Format, Workbook, XlsxError};
-use sqlx::Row;
+use sqlx::{PgPool, Row};
 
 use crate::AppState;
 use crate::auth::AuthUser;
@@ -123,8 +123,32 @@ struct Sheet {
 pub async fn workbook(State(state): State<AppState>, user: AuthUser) -> ApiResult<Response> {
     user.require_admin()?;
     let db = &state.db;
+    let sheets = [
+        standings(db).await?,
+        churches(db).await?,
+        activities(db).await?,
+        results(db).await?,
+        ledger(db).await?,
+    ];
 
-    let standings = sqlx::query(
+    let bytes = write_workbook(&sheets).map_err(|e| ApiError::Internal(e.into()))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, XLSX),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"evento.xlsx\"",
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// The standings: everyone active, best first.
+/// db -> Sheet "Clasificación" [[1, 27, "Ana", "Gómez", "Central", 12, 140, 145, 5], ..]
+async fn standings(db: &PgPool) -> ApiResult<Sheet> {
+    let rows = sqlx::query(
         "SELECT RANK() OVER (ORDER BY ps.total DESC)::INT AS rank, p.participant_number,
                 p.first_name::TEXT AS first_name, p.last_name::TEXT AS last_name,
                 c.name::TEXT AS church, p.age, ps.total, ps.total_added, ps.total_subtracted
@@ -151,8 +175,28 @@ pub async fn workbook(State(state): State<AppState>, user: AuthUser) -> ApiResul
         ]
     })
     .collect();
+    Ok(Sheet {
+        name: "Clasificación",
+        columns: &[
+            ("Puesto", 9.0),
+            ("Número", 9.0),
+            ("Nombre", 18.0),
+            ("Apellido", 18.0),
+            ("Iglesia", 22.0),
+            ("Edad", 7.0),
+            ("Total", 9.0),
+            ("Ganados", 10.0),
+            ("Perdidos", 10.0),
+        ],
+        rows,
+    })
+}
 
-    let churches = sqlx::query(CHURCHES)
+/// The churches ranked, with the average that compares churches of
+/// different sizes.
+/// db -> Sheet "Iglesias" [[1, "Central", 40, 2100, 52.5, "#12 Ana Gómez", 140], ..]
+async fn churches(db: &PgPool) -> ApiResult<Sheet> {
+    let rows = sqlx::query(CHURCHES)
         .fetch_all(db)
         .await?
         .into_iter()
@@ -171,8 +215,25 @@ pub async fn workbook(State(state): State<AppState>, user: AuthUser) -> ApiResul
             ]
         })
         .collect();
+    Ok(Sheet {
+        name: "Iglesias",
+        columns: &[
+            ("Puesto", 9.0),
+            ("Iglesia", 26.0),
+            ("Participantes", 13.0),
+            ("Puntos", 10.0),
+            ("Promedio por participante", 14.0),
+            ("Mejor participante", 30.0),
+            ("Sus puntos", 11.0),
+        ],
+        rows,
+    })
+}
 
-    let activities = sqlx::query(
+/// Every activity in programme order, with what it gave.
+/// db -> Sheet "Actividades" [["Mañana", "Carrera", "Escaneo por orden de llegada", ..], ..]
+async fn activities(db: &PgPool) -> ApiResult<Sheet> {
+    let rows = sqlx::query(
         "SELECT s.name::TEXT AS stage, a.name::TEXT AS activity, a.scoring_mode::TEXT AS mode,
                 a.state::TEXT AS state,
                 EXTRACT(EPOCH FROM a.start_at AT TIME ZONE 'America/Bogota')::BIGINT AS started,
@@ -202,10 +263,27 @@ pub async fn workbook(State(state): State<AppState>, user: AuthUser) -> ApiResul
         ]
     })
     .collect();
+    Ok(Sheet {
+        name: "Actividades",
+        columns: &[
+            ("Etapa", 18.0),
+            ("Actividad", 26.0),
+            ("Tipo", 28.0),
+            ("Estado", 12.0),
+            ("Inicio", 17.0),
+            ("Fin", 17.0),
+            ("Participantes con puntos", 14.0),
+            ("Puntos entregados", 12.0),
+        ],
+        rows,
+    })
+}
 
-    // Net points per person per activity: a cancelled scan or a correction
-    // nets out, and a person left with nothing is not listed.
-    let results = sqlx::query(
+/// Net points per person per activity: a cancelled scan or a correction
+/// nets out, and a person left with nothing is not listed.
+/// db -> Sheet "Resultados" [["Mañana", "Carrera", 27, "Ana Gómez", "1–20", 1, 50], ..]
+async fn results(db: &PgPool) -> ApiResult<Sheet> {
+    let rows = sqlx::query(
         "SELECT s.name::TEXT AS stage, a.name::TEXT AS activity, p.participant_number,
                 p.first_name || ' ' || p.last_name AS name,
                 MAX(t.name)::TEXT AS team,
@@ -240,8 +318,25 @@ pub async fn workbook(State(state): State<AppState>, user: AuthUser) -> ApiResul
         ]
     })
     .collect();
+    Ok(Sheet {
+        name: "Resultados",
+        columns: &[
+            ("Etapa", 18.0),
+            ("Actividad", 26.0),
+            ("Número", 9.0),
+            ("Participante", 28.0),
+            ("Equipo", 14.0),
+            ("Puesto", 9.0),
+            ("Puntos", 9.0),
+        ],
+        rows,
+    })
+}
 
-    let ledger = sqlx::query(
+/// Every change of points, oldest first, with who and why.
+/// db -> Sheet "Movimientos" [[2026-11-27 10:02, 27, "Ana Gómez", "Carrera", 50, ..], ..]
+async fn ledger(db: &PgPool) -> ApiResult<Sheet> {
+    let rows = sqlx::query(
         "SELECT EXTRACT(EPOCH FROM x.occurred_at AT TIME ZONE 'America/Bogota')::BIGINT AS at,
                 p.participant_number, p.first_name || ' ' || p.last_name AS name,
                 a.name::TEXT AS activity,
@@ -271,94 +366,22 @@ pub async fn workbook(State(state): State<AppState>, user: AuthUser) -> ApiResul
         ]
     })
     .collect();
-
-    let sheets = [
-        Sheet {
-            name: "Clasificación",
-            columns: &[
-                ("Puesto", 9.0),
-                ("Número", 9.0),
-                ("Nombre", 18.0),
-                ("Apellido", 18.0),
-                ("Iglesia", 22.0),
-                ("Edad", 7.0),
-                ("Total", 9.0),
-                ("Ganados", 10.0),
-                ("Perdidos", 10.0),
-            ],
-            rows: standings,
-        },
-        Sheet {
-            name: "Iglesias",
-            columns: &[
-                ("Puesto", 9.0),
-                ("Iglesia", 26.0),
-                ("Participantes", 13.0),
-                ("Puntos", 10.0),
-                ("Promedio por participante", 14.0),
-                ("Mejor participante", 30.0),
-                ("Sus puntos", 11.0),
-            ],
-            rows: churches,
-        },
-        Sheet {
-            name: "Actividades",
-            columns: &[
-                ("Etapa", 18.0),
-                ("Actividad", 26.0),
-                ("Tipo", 28.0),
-                ("Estado", 12.0),
-                ("Inicio", 17.0),
-                ("Fin", 17.0),
-                ("Participantes con puntos", 14.0),
-                ("Puntos entregados", 12.0),
-            ],
-            rows: activities,
-        },
-        Sheet {
-            name: "Resultados",
-            columns: &[
-                ("Etapa", 18.0),
-                ("Actividad", 26.0),
-                ("Número", 9.0),
-                ("Participante", 28.0),
-                ("Equipo", 14.0),
-                ("Puesto", 9.0),
-                ("Puntos", 9.0),
-            ],
-            rows: results,
-        },
-        Sheet {
-            name: "Movimientos",
-            columns: &[
-                ("Fecha", 17.0),
-                ("Número", 9.0),
-                ("Participante", 28.0),
-                ("Actividad", 26.0),
-                ("Puntos", 9.0),
-                ("Total después", 12.0),
-                ("Origen", 16.0),
-                ("Quién", 22.0),
-                ("Motivo", 40.0),
-            ],
-            rows: ledger,
-        },
-    ];
-
-    let bytes = write_workbook(&sheets).map_err(|e| ApiError::Internal(e.into()))?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, XLSX),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"evento.xlsx\"",
-            ),
+    Ok(Sheet {
+        name: "Movimientos",
+        columns: &[
+            ("Fecha", 17.0),
+            ("Número", 9.0),
+            ("Participante", 28.0),
+            ("Actividad", 26.0),
+            ("Puntos", 9.0),
+            ("Total después", 12.0),
+            ("Origen", 16.0),
+            ("Quién", 22.0),
+            ("Motivo", 40.0),
         ],
-        bytes,
-    )
-        .into_response())
+        rows,
+    })
 }
-
 /// Writes the sheets as one workbook, each with a bold header row that
 /// stays in view and a filter on every column.
 /// five sheets of rows -> the bytes of one .xlsx file

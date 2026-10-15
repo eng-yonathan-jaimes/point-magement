@@ -162,7 +162,7 @@ pub fn role_sql(role: Role) -> &'static str {
 }
 
 /// Parses permission list.
-/// ["scan", "manual_points"] -> [Scan, ManualPoints]
+/// `["scan", "manual_points"]` -> `[Scan, ManualPoints]`
 pub fn permissions_from_sql(texts: &[String]) -> ApiResult<Vec<Permission>> {
     texts
         .iter()

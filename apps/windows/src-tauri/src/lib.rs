@@ -8,6 +8,11 @@
 
 /// Opens desktop window.
 /// run() -> admin panel window
+///
+/// # Panics
+///
+/// If the window system cannot start the app, as on a machine without
+/// WebView2; there is nothing to fall back to.
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())

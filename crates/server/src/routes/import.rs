@@ -221,7 +221,7 @@ fn parse(file_name: &str, bytes: &[u8]) -> Result<Vec<Row>, String> {
 }
 
 /// Reads CSV table.
-/// "a,b\n1,2" -> [["a","b"], ["1","2"]]
+/// `"a,b\n1,2"` -> `[["a","b"], ["1","2"]]`
 fn read_csv(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
     // Excel on Spanish-language Windows saves CSV as Windows-1252 with
     // semicolons. Accept that as well as UTF-8 with commas.
@@ -277,7 +277,7 @@ fn read_xlsx(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
 }
 
 /// Maps header columns.
-/// [["Nombre"], ["Ana"]] -> [Row { first_name: "Ana", .. }]
+/// `[["Nombre"], ["Ana"]]` -> `[Row { first_name: "Ana", .. }]`
 fn rows_from_table(table: &[Vec<String>]) -> Result<Vec<Row>, String> {
     let Some((header, data)) = table.split_first() else {
         return Err("El archivo está vacío".to_owned());

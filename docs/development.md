@@ -172,6 +172,31 @@ Do not edit repo files through PowerShell `Get-Content` and `Set-Content`.
 Windows PowerShell 5.1 reads UTF-8 as Windows-1252 and garbles every accented
 character, which in a Spanish-language app is most files.
 
+## Load test
+
+`crates/server/src/bin/loadtest.rs` plays many staff phones against a running
+server over real HTTP: new taps, the same shirt again, retries reusing a scan
+id, late uploads with earlier tap times, and the activity check every five
+seconds. It then ends the activity and checks that every participant was
+counted once, that places run without gaps, and `check_invariants()`.
+
+**Never point it at the event's server.** It imports participants, creates a
+stage, a contest and staff users, and starts an activity. Give it a server and
+database of its own:
+
+```sh
+psql -U postgres -c "CREATE DATABASE pm_load"
+# in one terminal: the server under test, on its own port and database
+DATABASE_URL=postgres://…/pm_load BIND_ADDR=127.0.0.1:8081 PM_ADMIN_PASSWORD=… \n  cargo run --release --manifest-path crates/server/Cargo.toml -- create-admin admin
+DATABASE_URL=postgres://…/pm_load BIND_ADDR=127.0.0.1:8081 \n  cargo run --release --manifest-path crates/server/Cargo.toml
+# in another: the phones
+cargo run --release --manifest-path crates/server/Cargo.toml --features loadtest --bin loadtest -- \n  --server http://127.0.0.1:8081 --password … --phones 50 --seconds 90 \n  --database-url postgres://…/pm_load
+```
+
+It passes when nothing failed, the p95 answer time is under `--p95-ms` (300 by
+default), and every rule held. Run it once more on the event's server before
+the event, against a copy of the database or before the real data is loaded.
+
 ## What is verified
 
 - Core and phone layer: 49 tests, including a 50-byte budget for one scan,
