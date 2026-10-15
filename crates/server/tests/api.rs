@@ -8,13 +8,14 @@ use http_body_util::BodyExt;
 use pm_core::chip::{ChipKey, Keyring};
 use pm_core::ids::{from_hex16, new_client_scan_id};
 use pm_core::wire::{
-    self, ActivityKind, ActivityStatus, AwardStatus, CancelScanRequest, CancelScanResponse,
-    CancelStatus, Church, ChurchInput, ContestInput, ContestKind, ControlResponse, ControlStatus,
-    EntrySource, ErrorBody, Grouping, ImportRequest, ImportResponse, Leaderboard, LoginRequest,
-    LoginResponse, Me, Participant, ParticipantInput, Permission, PointHistory, PointsAdjusted,
-    PointsAdjustment, Role, RosterResponse, RunState, Saved, ScanBatch, ScanBatchResponse,
-    ScanRequest, ScanStatus, Schedule, Source, StageInput, TagResponse, TeamAwardRequest,
-    TeamAwardResponse, TeamBoard, User, UserInput,
+    self, ActivityKind, ActivityStatus, AuditEntry, AwardStatus, CancelScanRequest,
+    CancelScanResponse, CancelStatus, Church, ChurchInput, ContestInput, ContestKind,
+    ControlResponse, ControlStatus, EntrySource, ErrorBody, Grouping, ImportRequest,
+    ImportResponse, Leaderboard, LoginRequest, LoginResponse, Me, Participant, ParticipantInput,
+    Permission, PointFeedEntry, PointHistory, PointsAdjusted, PointsAdjustment, Role,
+    RosterResponse, RunState, Saved, ScanBatch, ScanBatchResponse, ScanRequest, ScanStatus,
+    Schedule, SessionInfo, Source, StageInput, TagResponse, TeamAwardRequest, TeamAwardResponse,
+    TeamBoard, User, UserInput,
 };
 use pm_server::{AppState, app};
 use serde::Serialize;
@@ -1329,5 +1330,97 @@ async fn a_mistaken_scan_can_be_cancelled(pool: PgPool) {
         admin.post("/v1/scans/cancel", &unknown).await.status,
         StatusCode::BAD_REQUEST,
         "a scan still in a phone's queue"
+    );
+}
+
+// ------------------------------------------------------ sessions and audit
+
+/// A lost phone is cut off from afar: the admin sees where a person is
+/// logged in and closes that one session; the phone's next request is
+/// refused while the person's other device keeps working.
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn an_admin_can_log_out_a_lost_phone(pool: PgPool) {
+    let admin = admin(&pool).await;
+    admin
+        .post("/v1/users", &staff_input("ana", vec![]))
+        .await
+        .ok::<Saved>();
+    let laptop = Client::login(&pool, "ana", "clave-staff-1").await;
+    let phone = Client::login(&pool, "ana", "clave-staff-1").await;
+    let users: Vec<User> = admin.get("/v1/users").await.ok();
+    let ana = users.iter().find(|u| u.username == "ana").unwrap().id;
+    let sessions_of = format!("/v1/users/{ana}/sessions");
+
+    // Most recently used first: the phone, which just asked something.
+    phone.get("/v1/auth/me").await.ok::<Me>();
+    let sessions: Vec<SessionInfo> = admin.get(&sessions_of).await.ok();
+    assert_eq!(sessions.len(), 2);
+    let lost = sessions[0].id;
+
+    let done: Saved = admin
+        .post(&format!("/v1/sessions/{lost}/revoke"), &())
+        .await
+        .ok();
+    assert_eq!(done.id, ana);
+    assert_eq!(
+        phone.get("/v1/auth/me").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(laptop.get("/v1/auth/me").await.status, StatusCode::OK);
+    let left: Vec<SessionInfo> = admin.get(&sessions_of).await.ok();
+    assert_eq!(left.len(), 1);
+
+    assert_eq!(
+        laptop.get(&sessions_of).await.status,
+        StatusCode::FORBIDDEN,
+        "only the admin sees and closes sessions"
+    );
+    let log: Vec<AuditEntry> = admin.get("/v1/audit").await.ok();
+    assert_eq!(log[0].what, "Cerró la sesión de ana en prueba");
+}
+
+/// The admin reads what happened in words, newest first and page by page,
+/// and every change of points across everyone, filtered to those by hand.
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn the_admin_sees_what_happened_in_words(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 1).await;
+    let s1 = stage(&admin, "Etapa 1", Grouping::Individual, None).await;
+    contest(&admin, s1, "Carrera", ContestKind::RankedScan, &[10]).await;
+    let activity = activity_of(&admin, "Carrera").await;
+    admin
+        .post(&format!("/v1/activities/{activity}/start"), &())
+        .await
+        .ok::<ControlResponse>();
+    let id = id_of(&pool, 1).await;
+    admin
+        .post(
+            &format!("/v1/participants/{id}/points"),
+            &adjustment(5, "Ayudó a recoger"),
+        )
+        .await
+        .ok::<PointsAdjusted>();
+
+    let log: Vec<AuditEntry> = admin.get("/v1/audit").await.ok();
+    let words: Vec<&str> = log.iter().map(|e| e.what.as_str()).collect();
+    assert_eq!(words[0], "Inició «Carrera»");
+    assert!(
+        words.contains(&"Registró al participante #1 Nombre1 Apellido1"),
+        "got {words:?}"
+    );
+    assert_eq!(log[0].by.as_deref(), Some("Ada Admin"));
+
+    let older: Vec<AuditEntry> = admin
+        .get(&format!("/v1/audit?before={}", log[0].id))
+        .await
+        .ok();
+    assert_eq!(older.len(), log.len() - 1, "the next page starts after it");
+
+    let feed: Vec<PointFeedEntry> = admin.get("/v1/audit/points?manual=true").await.ok();
+    assert_eq!(feed.len(), 1);
+    assert_eq!(feed[0].participant, "#1 Nombre1 Apellido1");
+    assert_eq!(
+        (feed[0].entry.delta, feed[0].entry.reason.as_deref()),
+        (5, Some("Ayudó a recoger"))
     );
 }

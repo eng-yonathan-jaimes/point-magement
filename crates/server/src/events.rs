@@ -77,6 +77,7 @@ impl Topic {
             // Deleting a contest that ran takes its points back.
             "stages" | "contests" => &[Schedule, Activity, Teams, Scores],
             "users" => &[Users, Teams],
+            "sessions" => &[Users],
             _ => &[],
         }
     }

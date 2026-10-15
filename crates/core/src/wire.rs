@@ -790,6 +790,41 @@ pub struct CancelScanResponse {
     pub new_total: i32,
 }
 
+// ======================================================= sessions and audit
+
+/// A device where a user is logged in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: i64,
+    /// The phone model, or the browser's description of itself.
+    pub device: String,
+    pub created_ms: i64,
+    pub last_seen_ms: i64,
+    /// The session making this request.
+    pub current: bool,
+}
+
+/// One entry of the general audit log, already put in words.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub at_ms: i64,
+    /// Who did it; `None` for the system.
+    pub by: Option<String>,
+    /// Spanish, e.g. "Inició «Carrera de relevos»".
+    pub what: String,
+}
+
+/// One row of the points ledger of everyone, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointFeedEntry {
+    pub id: i64,
+    pub participant_id: i32,
+    /// "#12 Ana Gómez".
+    pub participant: String,
+    pub entry: PointEntry,
+}
+
 // ================================================================ generic
 
 /// Id of something just created.
@@ -1130,6 +1165,9 @@ mod tests {
             PointsAdjusted,
             CancelScanRequest,
             CancelScanResponse,
+            SessionInfo,
+            AuditEntry,
+            PointFeedEntry,
             Saved,
             ErrorBody,
         );

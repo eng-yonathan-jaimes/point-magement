@@ -3,7 +3,9 @@
   import { onChange } from "../lib/live";
   import { get, getList, post } from "../lib/api";
   import { orNull, permissionLabel } from "../lib/format";
+  import Modal from "../lib/Modal.svelte";
   import PasswordInput from "../lib/PasswordInput.svelte";
+  import Sessions from "../lib/Sessions.svelte";
   import {
     Permission,
     Role,
@@ -18,6 +20,8 @@
   let error = $state("");
   let message = $state("");
   let busy = $state(false);
+  /** The user whose sessions window is open. */
+  let sessionsOf = $state<User | null>(null);
 
   /**
    * Loads users, schedule.
@@ -231,10 +235,19 @@
               {u.role === Role.Admin ? "Todos" : u.permissions.map((p) => permissionLabel[p]).join(", ")}
             </td>
             <td class="small">{u.team_ids.map((id) => teamName.get(id) ?? id).join(", ")}</td>
-            <td><button class="ghost" onclick={() => edit(u)}>Editar</button></td>
+            <td class="row">
+              <button class="ghost" onclick={() => edit(u)}>Editar</button>
+              <button class="ghost" onclick={() => (sessionsOf = u)}>Sesiones</button>
+            </td>
           </tr>
         {/each}
       </tbody>
     </table>
   </div>
+
+  {#if sessionsOf}
+    <Modal onclose={() => (sessionsOf = null)}>
+      <Sessions user={sessionsOf} onclose={() => (sessionsOf = null)} />
+    </Modal>
+  {/if}
 </section>

@@ -40,6 +40,9 @@
   "PointsAdjusted": ["requested", "applied", "new_total"],
   "CancelScanRequest": ["client_scan_id:bytes", "reason"],
   "CancelScanResponse": ["status", "removed", "new_total"],
+  "SessionInfo": ["id", "device", "created_ms", "last_seen_ms", "current"],
+  "AuditEntry": ["id", "at_ms", "by", "what"],
+  "PointFeedEntry": ["id", "participant_id", "participant", "entry:PointEntry"],
   "Saved": ["id"],
   "ErrorBody": ["code", "message"]
 }

@@ -4,6 +4,7 @@ import {
   AwardStatus,
   ContestKind,
   ControlStatus,
+  EntrySource,
   Grouping,
   Permission,
   RunState,
@@ -124,3 +125,42 @@ export function intOrNull(value: unknown): number | null {
   const n = Number(value);
   return Number.isInteger(n) ? n : null;
 }
+
+/**
+ * A session's device in words. Phones send their model as is; browsers
+ * send a long technical string, reduced to its browser and system.
+ * "Mozilla/5.0 (Windows NT 10.0; …) … Edg/141.0" -> "Edge en Windows"
+ */
+export function deviceName(label: string): string {
+  if (!label) return "Dispositivo sin nombre";
+  if (!label.startsWith("Mozilla/")) return label;
+  const system = /Windows/.test(label)
+    ? "Windows"
+    : /Android/.test(label)
+      ? "Android"
+      : /iPhone|iPad/.test(label)
+        ? "iPhone"
+        : /Mac OS/.test(label)
+          ? "Mac"
+          : /Linux/.test(label)
+            ? "Linux"
+            : "otro sistema";
+  const browser = /Edg\//.test(label)
+    ? "Edge"
+    : /Firefox\//.test(label)
+      ? "Firefox"
+      : /Chrome\//.test(label)
+        ? "Chrome"
+        : /Safari\//.test(label)
+          ? "Safari"
+          : "Navegador";
+  return `${browser} en ${system}`;
+}
+
+export const entrySourceLabel: Record<EntrySource, string> = {
+  [EntrySource.Nfc]: "Chip",
+  [EntrySource.Qr]: "Código QR",
+  [EntrySource.Typed]: "Número escrito",
+  [EntrySource.Manual]: "A mano",
+  [EntrySource.System]: "Reclasificación automática",
+};

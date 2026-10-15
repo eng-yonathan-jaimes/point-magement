@@ -10,6 +10,7 @@ use pm_core::wire::{
     PointHistory, PointsAdjusted, PointsAdjustment,
 };
 use sqlx::Row;
+use sqlx::postgres::PgRow;
 
 use crate::AppState;
 use crate::auth::AuthUser;
@@ -37,57 +38,74 @@ pub async fn history(
             .await?
             .ok_or(ApiError::NotFound)?;
 
-    // The row that recorded a scan offers it for cancelling while it stands;
-    // the removal a cancellation writes is a manual row of its own.
-    let rows = sqlx::query(
-        "SELECT epoch_ms(x.occurred_at) AS at_ms,
-                CASE WHEN x.type = 'add' THEN x.points ELSE -x.points END AS delta,
-                x.requested_points AS requested,
-                x.total_after,
-                x.source::TEXT AS source,
-                a.name::TEXT AS activity,
-                x.scan_position AS position,
-                u.first_name || ' ' || u.last_name AS by,
-                x.reason,
-                CASE WHEN x.source IN ('nfc', 'qr', 'typed') AND s.cancelled_at IS NULL
-                     THEN replace(s.client_scan_id::TEXT, '-', '') END AS cancel_scan,
-                (x.source IN ('nfc', 'qr', 'typed') AND s.cancelled_at IS NOT NULL) AS cancelled
-           FROM point_audit x
-           JOIN app_user u      ON u.id = x.user_id
-           LEFT JOIN activity a ON a.id = x.activity_id
-           LEFT JOIN scan s     ON s.id = x.scan_id
-          WHERE x.participant_id = $1
-          ORDER BY x.id DESC
-          LIMIT $2",
-    )
+    let entries = sqlx::query(ledger_query!(
+        " WHERE x.participant_id = $1 ORDER BY x.id DESC LIMIT $2"
+    ))
     .bind(id)
     .bind(HISTORY_ROWS)
     .fetch_all(&state.db)
-    .await?;
-
-    let entries = rows
-        .into_iter()
-        .map(|r| {
-            Ok(PointEntry {
-                at_ms: r.get("at_ms"),
-                delta: r.get("delta"),
-                requested: r.get("requested"),
-                total_after: r.get("total_after"),
-                source: EntrySource::from_sql(r.get("source"))?,
-                activity: r.get("activity"),
-                position: r.get("position"),
-                by: r.get("by"),
-                reason: r.get("reason"),
-                cancel_scan: r
-                    .get::<Option<String>, _>("cancel_scan")
-                    .map(|hex| from_hex16(&hex))
-                    .transpose()?,
-                cancelled: r.get::<Option<bool>, _>("cancelled").unwrap_or(false),
-            })
-        })
-        .collect::<ApiResult<Vec<_>>>()?;
+    .await?
+    .iter()
+    .map(ledger_entry)
+    .collect::<ApiResult<Vec<_>>>()?;
 
     Ok(Msgpack(PointHistory { total, entries }))
+}
+
+/// The ledger's columns and joins, followed by `$tail` (its WHERE and ORDER
+/// BY), shared by one person's history and the feed of everyone
+/// (`audit.rs`). A macro so the query stays one static string. The row that
+/// recorded a scan offers it for cancelling while it stands; the removal a
+/// cancellation writes is a manual row of its own.
+macro_rules! ledger_query {
+    ($tail:literal) => {
+        concat!(
+            "
+    SELECT x.id,
+           x.participant_id,
+           '#' || p.participant_number || ' ' || p.first_name || ' ' || p.last_name AS participant,
+           epoch_ms(x.occurred_at) AS at_ms,
+           CASE WHEN x.type = 'add' THEN x.points ELSE -x.points END AS delta,
+           x.requested_points AS requested,
+           x.total_after,
+           x.source::TEXT AS source,
+           a.name::TEXT AS activity,
+           x.scan_position AS position,
+           u.first_name || ' ' || u.last_name AS by,
+           x.reason,
+           CASE WHEN x.source IN ('nfc', 'qr', 'typed') AND s.cancelled_at IS NULL
+                THEN replace(s.client_scan_id::TEXT, '-', '') END AS cancel_scan,
+           (x.source IN ('nfc', 'qr', 'typed') AND s.cancelled_at IS NOT NULL) AS cancelled
+      FROM point_audit x
+      JOIN participant p   ON p.id = x.participant_id
+      JOIN app_user u      ON u.id = x.user_id
+      LEFT JOIN activity a ON a.id = x.activity_id
+      LEFT JOIN scan s     ON s.id = x.scan_id",
+            $tail
+        )
+    };
+}
+pub(crate) use ledger_query;
+
+/// Reads one ledger row selected with `ledger_query!`.
+/// row { delta: -5, source: "manual", .. } -> `PointEntry` { delta: -5, .. }
+pub fn ledger_entry(r: &PgRow) -> ApiResult<PointEntry> {
+    Ok(PointEntry {
+        at_ms: r.get("at_ms"),
+        delta: r.get("delta"),
+        requested: r.get("requested"),
+        total_after: r.get("total_after"),
+        source: EntrySource::from_sql(r.get("source"))?,
+        activity: r.get("activity"),
+        position: r.get("position"),
+        by: r.get("by"),
+        reason: r.get("reason"),
+        cancel_scan: r
+            .get::<Option<String>, _>("cancel_scan")
+            .map(|hex| from_hex16(&hex))
+            .transpose()?,
+        cancelled: r.get::<Option<bool>, _>("cancelled").unwrap_or(false),
+    })
 }
 
 /// Adds or removes points by hand, once per request id.

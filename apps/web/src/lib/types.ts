@@ -286,6 +286,28 @@ export interface CancelScanResponse {
   new_total: number;
 }
 
+export interface SessionInfo {
+  id: number;
+  device: string;
+  created_ms: number;
+  last_seen_ms: number;
+  current: boolean;
+}
+
+export interface AuditEntry {
+  id: number;
+  at_ms: number;
+  by: string | null;
+  what: string;
+}
+
+export interface PointFeedEntry {
+  id: number;
+  participant_id: number;
+  participant: string;
+  entry: PointEntry;
+}
+
 export interface Saved {
   id: number;
 }

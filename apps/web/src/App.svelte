@@ -5,6 +5,7 @@
   import { can, isAdmin, logout, refreshMe, restore, session } from "./lib/session.svelte";
   import { Permission } from "./lib/types";
   import Churches from "./pages/Churches.svelte";
+  import History from "./pages/History.svelte";
   import Leaderboard from "./pages/Leaderboard.svelte";
   import Live from "./pages/Live.svelte";
   import Login from "./pages/Login.svelte";
@@ -27,6 +28,7 @@
       { path: routes.participants, label: "Participantes", show: true },
       { path: routes.churches, label: "Iglesias", show: can(Permission.RegisterParticipants) },
       { path: routes.users, label: "Usuarios", show: isAdmin() },
+      { path: routes.history, label: "Historial", show: isAdmin() },
       { path: routes.leaderboard, label: "Tabla pública", show: true },
     ].filter((l) => l.show),
   );
@@ -61,6 +63,8 @@
       <Churches />
     {:else if router.path === routes.users && isAdmin()}
       <Users />
+    {:else if router.path === routes.history && isAdmin()}
+      <History />
     {:else}
       <Live />
     {/if}

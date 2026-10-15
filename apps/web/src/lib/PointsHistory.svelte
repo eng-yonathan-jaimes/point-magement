@@ -5,12 +5,11 @@
   // Reloads live while open, so a scan on a phone shows up at once.
   import { onMount } from "svelte";
   import { get, newRequestId, post } from "./api";
-  import { when } from "./format";
+  import { entrySourceLabel, when } from "./format";
   import { onChange } from "./live";
   import { can } from "./session.svelte";
   import {
     CancelStatus,
-    EntrySource,
     Permission,
     type CancelScanResponse,
     type Participant,
@@ -27,14 +26,6 @@
   let busy = $state(false);
 
   const canChange = $derived(can(Permission.ManualPoints));
-
-  const sourceLabel: Record<EntrySource, string> = {
-    [EntrySource.Nfc]: "Chip",
-    [EntrySource.Qr]: "Código QR",
-    [EntrySource.Typed]: "Número escrito",
-    [EntrySource.Manual]: "A mano",
-    [EntrySource.System]: "Reclasificación automática",
-  };
 
   /**
    * Loads the ledger.
@@ -194,7 +185,7 @@
             <td>
               {e.activity ?? "Ajuste fuera de actividad"}
               <div class="muted small">
-                {sourceLabel[e.source]}{#if e.position} · {e.position}.º puesto{/if}{#if e.cancelled} · anulado{/if}
+                {entrySourceLabel[e.source]}{#if e.position} · {e.position}.º puesto{/if}{#if e.cancelled} · anulado{/if}
               </div>
             </td>
             <td class="num" class:plus={e.delta > 0} class:minus={e.delta < 0}>

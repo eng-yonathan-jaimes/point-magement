@@ -4,6 +4,7 @@
 //! of change notices, see `events.rs`.
 
 mod activity;
+mod audit;
 mod auth;
 mod churches;
 mod import;
@@ -13,6 +14,7 @@ mod points;
 mod roster;
 mod scans;
 mod schedule;
+mod sessions;
 mod teams;
 mod users;
 
@@ -74,6 +76,10 @@ pub fn router() -> Router<AppState> {
         .route("/contests/{id}/delete", post(schedule::delete_contest))
         .route("/users", get(users::list).post(users::create))
         .route("/users/{id}", post(users::update))
+        .route("/users/{id}/sessions", get(sessions::list))
+        .route("/sessions/{id}/revoke", post(sessions::revoke))
+        .route("/audit", get(audit::log))
+        .route("/audit/points", get(audit::points))
         .route("/leaderboard", get(leaderboard::get))
         .route("/events", get(events::stream))
         .route_layer(axum::middleware::from_fn(protocol_guard));
