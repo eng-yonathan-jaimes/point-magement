@@ -8,7 +8,7 @@
 use axum::extract::State;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use pm_core::wire::{ChurchStanding, EventSummary};
+use pm_core::wire::{ChurchStanding, ContestKind, EntrySource, EventSummary, RunState};
 use rust_xlsxwriter::{ExcelDateTime, Format, Workbook, XlsxError};
 use sqlx::{PgPool, Row};
 
@@ -24,7 +24,7 @@ const CHURCHES: &str = "
     SELECT COALESCE(c.name, 'Sin iglesia') AS name,
            COUNT(*)::INT AS participants,
            COALESCE(SUM(ps.total), 0)::INT AS total,
-           (array_agg('#' || p.participant_number || ' ' || p.first_name || ' ' || p.last_name
+           (array_agg(participant_label(p.participant_number, p.first_name, p.last_name)
                       ORDER BY ps.total DESC, p.participant_number))[1] AS best,
            COALESCE(MAX(ps.total), 0)::INT AS best_total
       FROM participant p
@@ -236,11 +236,11 @@ async fn activities(db: &PgPool) -> ApiResult<Sheet> {
     let rows = sqlx::query(
         "SELECT s.name::TEXT AS stage, a.name::TEXT AS activity, a.scoring_mode::TEXT AS mode,
                 a.state::TEXT AS state,
-                EXTRACT(EPOCH FROM a.start_at AT TIME ZONE 'America/Bogota')::BIGINT AS started,
-                EXTRACT(EPOCH FROM a.end_at AT TIME ZONE 'America/Bogota')::BIGINT AS ended,
+                event_local_epoch(a.start_at) AS started,
+                event_local_epoch(a.end_at) AS ended,
                 (SELECT COUNT(DISTINCT x.participant_id) FROM point_audit x
                   WHERE x.activity_id = a.id)::INT AS people,
-                (SELECT COALESCE(SUM(CASE WHEN x.type = 'add' THEN x.points ELSE -x.points END), 0)
+                (SELECT COALESCE(SUM(signed_points(x.type, x.points)), 0)
                    FROM point_audit x WHERE x.activity_id = a.id)::INT AS points
            FROM activity a
            JOIN contest c ON c.id = a.contest_id
@@ -251,18 +251,18 @@ async fn activities(db: &PgPool) -> ApiResult<Sheet> {
     .await?
     .into_iter()
     .map(|r| {
-        vec![
+        Ok(vec![
             Cell::Text(r.get("stage")),
             Cell::Text(r.get("activity")),
-            Cell::Text(mode_label(r.get("mode")).to_owned()),
-            Cell::Text(state_label(r.get("state")).to_owned()),
+            Cell::Text(kind_label(ContestKind::from_sql(r.get("mode"))?).to_owned()),
+            Cell::Text(state_label(RunState::from_sql(r.get("state"))?).to_owned()),
             r.get::<Option<i64>, _>("started").into(),
             r.get::<Option<i64>, _>("ended").into(),
             Cell::Int(r.get("people")),
             Cell::Int(r.get("points")),
-        ]
+        ])
     })
-    .collect();
+    .collect::<ApiResult<_>>()?;
     Ok(Sheet {
         name: "Actividades",
         columns: &[
@@ -285,10 +285,10 @@ async fn activities(db: &PgPool) -> ApiResult<Sheet> {
 async fn results(db: &PgPool) -> ApiResult<Sheet> {
     let rows = sqlx::query(
         "SELECT s.name::TEXT AS stage, a.name::TEXT AS activity, p.participant_number,
-                p.first_name || ' ' || p.last_name AS name,
+                full_name(p.first_name, p.last_name) AS name,
                 MAX(t.name)::TEXT AS team,
                 MAX(COALESCE(sc.position, ta.position)) AS position,
-                SUM(CASE WHEN x.type = 'add' THEN x.points ELSE -x.points END)::INT AS points
+                SUM(signed_points(x.type, x.points))::INT AS points
            FROM point_audit x
            JOIN activity a         ON a.id = x.activity_id
            JOIN contest c          ON c.id = a.contest_id
@@ -300,7 +300,7 @@ async fn results(db: &PgPool) -> ApiResult<Sheet> {
            LEFT JOIN team_award ta ON ta.activity_id = a.id AND ta.team_id = x.team_id
           GROUP BY s.sort_order, s.id, s.name, c.sort_order, c.id, a.id, a.name,
                    p.id, p.participant_number, p.first_name, p.last_name
-         HAVING SUM(CASE WHEN x.type = 'add' THEN x.points ELSE -x.points END) <> 0
+         HAVING SUM(signed_points(x.type, x.points)) <> 0
           ORDER BY s.sort_order, s.id, c.sort_order, c.id, points DESC, p.participant_number",
     )
     .fetch_all(db)
@@ -337,12 +337,12 @@ async fn results(db: &PgPool) -> ApiResult<Sheet> {
 /// db -> Sheet "Movimientos" [[2026-11-27 10:02, 27, "Ana Gómez", "Carrera", 50, ..], ..]
 async fn ledger(db: &PgPool) -> ApiResult<Sheet> {
     let rows = sqlx::query(
-        "SELECT EXTRACT(EPOCH FROM x.occurred_at AT TIME ZONE 'America/Bogota')::BIGINT AS at,
-                p.participant_number, p.first_name || ' ' || p.last_name AS name,
+        "SELECT event_local_epoch(x.occurred_at) AS at,
+                p.participant_number, full_name(p.first_name, p.last_name) AS name,
                 a.name::TEXT AS activity,
-                CASE WHEN x.type = 'add' THEN x.points ELSE -x.points END AS delta,
+                signed_points(x.type, x.points) AS delta,
                 x.total_after, x.source::TEXT AS source,
-                u.first_name || ' ' || u.last_name AS by, x.reason
+                full_name(u.first_name, u.last_name) AS by, x.reason
            FROM point_audit x
            JOIN participant p   ON p.id = x.participant_id
            JOIN app_user u      ON u.id = x.user_id
@@ -353,19 +353,19 @@ async fn ledger(db: &PgPool) -> ApiResult<Sheet> {
     .await?
     .into_iter()
     .map(|r| {
-        vec![
+        Ok(vec![
             Cell::Time(r.get("at")),
             Cell::Int(r.get("participant_number")),
             Cell::Text(r.get("name")),
             r.get::<Option<String>, _>("activity").into(),
             Cell::Int(r.get("delta")),
             Cell::Int(r.get("total_after")),
-            Cell::Text(source_label(r.get("source")).to_owned()),
+            Cell::Text(source_label(EntrySource::from_sql(r.get("source"))?).to_owned()),
             Cell::Text(r.get("by")),
             r.get::<Option<String>, _>("reason").into(),
-        ]
+        ])
     })
-    .collect();
+    .collect::<ApiResult<_>>()?;
     Ok(Sheet {
         name: "Movimientos",
         columns: &[
@@ -430,37 +430,34 @@ fn write_workbook(sheets: &[Sheet]) -> Result<Vec<u8>, XlsxError> {
     workbook.save_to_buffer()
 }
 
-/// Names a scoring mode.
-/// "ranked_scan" -> "Escaneo por orden de llegada"
-fn mode_label(mode: &str) -> &'static str {
-    match mode {
-        "ranked_scan" => "Escaneo por orden de llegada",
-        "fixed_scan" => "Escaneo con puntos fijos",
-        "manual" => "Resultado por equipos",
-        _ => "Otro",
+/// Names a scoring mode, in the panel's words.
+/// ContestKind::RankedScan -> "Escaneo por orden de llegada"
+fn kind_label(kind: ContestKind) -> &'static str {
+    match kind {
+        ContestKind::RankedScan => "Escaneo por orden de llegada",
+        ContestKind::FixedScan => "Escaneo con puntos fijos",
+        ContestKind::Team => "Resultado por equipos",
     }
 }
 
 /// Names an activity state.
-/// "ended" -> "Terminada"
-fn state_label(state: &str) -> &'static str {
+/// RunState::Ended -> "Terminada"
+fn state_label(state: RunState) -> &'static str {
     match state {
-        "pending" => "Pendiente",
-        "running" => "En curso",
-        "ended" => "Terminada",
-        _ => "Otro",
+        RunState::Pending => "Pendiente",
+        RunState::Running => "En curso",
+        RunState::Ended => "Terminada",
     }
 }
 
-/// Names where a ledger row came from.
-/// "typed" -> "Número escrito"
-fn source_label(source: &str) -> &'static str {
+/// Names where a ledger row came from, in the panel's words.
+/// EntrySource::Typed -> "Número escrito"
+fn source_label(source: EntrySource) -> &'static str {
     match source {
-        "nfc" => "Chip",
-        "qr" => "Código QR",
-        "typed" => "Número escrito",
-        "manual" => "A mano",
-        "system" => "Automático",
-        _ => "Otro",
+        EntrySource::Nfc => "Chip",
+        EntrySource::Qr => "Código QR",
+        EntrySource::Typed => "Número escrito",
+        EntrySource::Manual => "A mano",
+        EntrySource::System => "Reclasificación automática",
     }
 }

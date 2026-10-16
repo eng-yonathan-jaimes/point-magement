@@ -45,10 +45,7 @@ async fn main() -> Result<()> {
         .context("could not connect to Postgres")?;
 
     if migrate_on_start() {
-        sqlx::migrate!("../../migrations")
-            .run(&db)
-            .await
-            .context("migrations failed")?;
+        apply_migrations(&db).await?;
     }
 
     match args.first().map(String::as_str) {
@@ -82,10 +79,7 @@ async fn migrate() -> Result<()> {
         .connect(&url)
         .await
         .context("could not connect to Postgres")?;
-    sqlx::migrate!("../../migrations")
-        .run(&db)
-        .await
-        .context("migrations failed")?;
+    apply_migrations(&db).await?;
     tracing::info!("migrations applied");
 
     if let (Ok(role), Ok(password)) = (
@@ -220,4 +214,13 @@ async fn shutdown_signal() {
     }
 
     tracing::info!("shutting down");
+}
+
+/// Brings the schema up to date; the migrations are built into the binary.
+/// db at 0006 -> db at the latest migration
+async fn apply_migrations(db: &PgPool) -> Result<()> {
+    sqlx::migrate!("../../migrations")
+        .run(db)
+        .await
+        .context("migrations failed")
 }

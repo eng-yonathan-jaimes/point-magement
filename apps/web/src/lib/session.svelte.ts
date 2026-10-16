@@ -1,6 +1,7 @@
 // Who is logged in, shared by every page.
 
 import { ApiError, get, post, setToken, whenLoggedOut, getToken } from "./api";
+import { deviceName } from "./format";
 import { Permission, Role, type LoginResponse, type Me } from "./types";
 
 export const session = $state<{ me: Me | null; checked: boolean }>({ me: null, checked: false });
@@ -49,7 +50,7 @@ export async function login(username: string, password: string): Promise<void> {
   const resp = await post<LoginResponse>(
     "/v1/auth/login",
     "LoginRequest",
-    { username, password, device_label: navigator.userAgent.slice(0, 100) },
+    { username, password, device_label: deviceName(navigator.userAgent) },
     "LoginResponse",
   );
   setToken(resp.token);

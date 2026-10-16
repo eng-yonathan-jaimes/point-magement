@@ -63,15 +63,15 @@ macro_rules! ledger_query {
             "
     SELECT x.id,
            x.participant_id,
-           '#' || p.participant_number || ' ' || p.first_name || ' ' || p.last_name AS participant,
+           participant_label(p.participant_number, p.first_name, p.last_name) AS participant,
            epoch_ms(x.occurred_at) AS at_ms,
-           CASE WHEN x.type = 'add' THEN x.points ELSE -x.points END AS delta,
+           signed_points(x.type, x.points) AS delta,
            x.requested_points AS requested,
            x.total_after,
            x.source::TEXT AS source,
            a.name::TEXT AS activity,
            x.scan_position AS position,
-           u.first_name || ' ' || u.last_name AS by,
+           full_name(u.first_name, u.last_name) AS by,
            x.reason,
            CASE WHEN x.source IN ('nfc', 'qr', 'typed') AND s.cancelled_at IS NULL
                 THEN replace(s.client_scan_id::TEXT, '-', '') END AS cancel_scan,
@@ -178,17 +178,8 @@ pub async fn cancel(
         .fetch_one(&state.db)
         .await?;
 
-    let status = match row.get::<String, _>("status").as_str() {
-        "ok" => CancelStatus::Ok,
-        "already_cancelled" => CancelStatus::AlreadyCancelled,
-        other => {
-            return Err(ApiError::Internal(anyhow::anyhow!(
-                "unknown cancel status {other:?}"
-            )));
-        }
-    };
     Ok(Msgpack(CancelScanResponse {
-        status,
+        status: CancelStatus::from_sql(row.get("status"))?,
         removed: row.get("removed"),
         new_total: row.get("new_total"),
     }))

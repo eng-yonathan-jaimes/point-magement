@@ -48,7 +48,7 @@ function fieldsOf(type: WireType): Field[] {
  * Converts to array.
  * { id: 5, name: "Central" } -> [5, "Central", null]
  */
-export function toWire(type: WireType, value: object): unknown[] {
+function toWire(type: WireType, value: object): unknown[] {
   const record = value as Record<string, unknown>;
   return fieldsOf(type).map((f) => {
     const v = record[f.name];
@@ -63,7 +63,7 @@ export function toWire(type: WireType, value: object): unknown[] {
  * Converts from array.
  * [5, "Central", null] -> { id: 5, name: "Central", address: null }
  */
-export function fromWire<T>(type: WireType, value: unknown): T {
+function fromWire<T>(type: WireType, value: unknown): T {
   if (!Array.isArray(value)) throw new Error(`expected ${type} as an array`);
   const out: Record<string, unknown> = {};
   fieldsOf(type).forEach((f, i) => {

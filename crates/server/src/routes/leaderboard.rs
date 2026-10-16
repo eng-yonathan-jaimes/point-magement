@@ -2,14 +2,16 @@
 //! is why it shows only number, first name and last initial [decision 12].
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use pm_core::wire::{LeaderRow, Leaderboard};
 use serde::Deserialize;
 use sqlx::Row;
 
+use super::input::optional_text;
 use crate::AppState;
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
+use crate::middleware::not_modified;
 use crate::msgpack::Msgpack;
 
 const DEFAULT_ROWS: i64 = 100;
@@ -30,12 +32,7 @@ pub async fn get(
     Query(q): Query<LeaderboardQuery>,
 ) -> ApiResult<Response> {
     let limit = q.limit.unwrap_or(DEFAULT_ROWS).clamp(1, MAX_ROWS);
-    let search = q
-        .search
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let search = optional_text(q.search.as_deref());
 
     // Changes whenever any score or any participant changes.
     let version = sqlx::query(
@@ -47,17 +44,13 @@ pub async fn get(
     .await?;
     let (v, participants): (i64, i32) = (version.get("v"), version.get("n"));
 
-    let etag = format!(
+    let tag = format!(
         "\"lb-{v}-{participants}-{limit}-{}\"",
         pm_core::ids::to_hex(search.as_deref().unwrap_or_default().as_bytes())
     );
-    let etag_value = HeaderValue::from_str(&etag).expect("etag is ASCII");
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|h| h == etag)
-    {
-        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag_value)]).into_response());
+    let etag_value = HeaderValue::from_str(&tag).map_err(|e| ApiError::Internal(e.into()))?;
+    if let Some(unchanged) = not_modified(&headers, &etag_value) {
+        return Ok(unchanged);
     }
 
     let rows = sqlx::query(

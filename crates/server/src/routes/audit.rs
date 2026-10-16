@@ -37,9 +37,9 @@ pub async fn log(
     // subject was renamed; something since deleted reads as such.
     let rows = sqlx::query(
         "SELECT l.id, epoch_ms(l.created_at) AS at_ms, l.action, l.entity, l.entity_id,
-                u.first_name || ' ' || u.last_name AS by,
-                '#' || p.participant_number || ' ' || p.first_name || ' ' || p.last_name AS participant,
-                '#' || sp.participant_number || ' ' || sp.first_name || ' ' || sp.last_name
+                full_name(u.first_name, u.last_name) AS by,
+                participant_label(p.participant_number, p.first_name, p.last_name) AS participant,
+                participant_label(sp.participant_number, sp.first_name, sp.last_name)
                     AS scan_participant,
                 a.name::TEXT AS activity,
                 tu.username AS target_user,
@@ -53,10 +53,10 @@ pub async fn log(
                 (l.detail->>'removed')::INT AS removed
            FROM audit_log l
            LEFT JOIN app_user u     ON u.id = l.user_id
-           LEFT JOIN participant p  ON l.entity = 'participant' AND p.id::TEXT = l.entity_id
-           LEFT JOIN activity a     ON l.entity = 'activity' AND a.id::TEXT = l.entity_id
-           LEFT JOIN app_user tu    ON l.entity = 'user' AND tu.id::TEXT = l.entity_id
-           LEFT JOIN scan s         ON l.entity = 'scan' AND s.id::TEXT = l.entity_id
+           LEFT JOIN participant p  ON p.id = (CASE WHEN l.entity = 'participant' THEN l.entity_id END)::INT
+           LEFT JOIN activity a     ON a.id = (CASE WHEN l.entity = 'activity' THEN l.entity_id END)::INT
+           LEFT JOIN app_user tu    ON tu.id = (CASE WHEN l.entity = 'user' THEN l.entity_id END)::INT
+           LEFT JOIN scan s         ON s.id = (CASE WHEN l.entity = 'scan' THEN l.entity_id END)::BIGINT
            LEFT JOIN participant sp ON sp.id = s.participant_id
           WHERE $1::BIGINT IS NULL OR l.id < $1
           ORDER BY l.id DESC
@@ -180,4 +180,30 @@ fn describe(r: &PgRow) -> String {
             r.get::<Option<String>, _>("entity_id").unwrap_or_default()
         ),
     }
+}
+
+/// Writes one entry of the general audit log, inside the transaction of the
+/// change it records so the two commit or fail together. `describe` above
+/// puts each action in words; a new action needs a line there too.
+/// (tx, admin 1, "update_user", "user", Some("3"), None) -> one row
+pub async fn record<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    by: i32,
+    action: &str,
+    entity: &str,
+    entity_id: Option<String>,
+    detail: Option<serde_json::Value>,
+) -> ApiResult<()> {
+    sqlx::query(
+        "INSERT INTO audit_log (user_id, action, entity, entity_id, detail)
+         VALUES ($1, $2, $3, $4, COALESCE($5::TEXT::JSONB, '{}'))",
+    )
+    .bind(by)
+    .bind(action)
+    .bind(entity)
+    .bind(entity_id)
+    .bind(detail.map(|d| d.to_string()))
+    .execute(db)
+    .await?;
+    Ok(())
 }

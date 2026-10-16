@@ -4,7 +4,6 @@
 
 export const routes = {
   leaderboard: "/tablero",
-  login: "/entrar",
   live: "/en-vivo",
   schedule: "/programa",
   participants: "/participantes",
@@ -13,8 +12,6 @@ export const routes = {
   history: "/historial",
   reports: "/reportes",
 } as const;
-
-export type Route = (typeof routes)[keyof typeof routes];
 
 /**
  * Reads current path.
@@ -36,11 +33,3 @@ window.addEventListener("hashchange", () => {
   router.path = current();
   if (router.path !== routes.leaderboard) router.lastPanel = router.path;
 });
-
-/**
- * Navigates to page.
- * "/iglesias" -> location.hash = "#/iglesias"
- */
-export function go(path: Route): void {
-  location.hash = path;
-}

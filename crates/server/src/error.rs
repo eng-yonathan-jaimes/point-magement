@@ -39,6 +39,19 @@ pub enum ApiError {
 }
 
 impl ApiError {
+    /// For a write that names another row by id: that row not existing
+    /// becomes a 400 with `what`; any other database error converts as
+    /// usual. Each caller names the row, so the message fits the form.
+    /// (foreign key violation, "La etapa no existe") -> BadRequest("La etapa no existe")
+    pub fn missing_reference(what: &'static str) -> impl FnOnce(sqlx::Error) -> Self {
+        move |e| match &e {
+            sqlx::Error::Database(db) if db.is_foreign_key_violation() => {
+                Self::BadRequest(what.to_owned())
+            }
+            _ => e.into(),
+        }
+    }
+
     /// Splits error parts.
     /// ApiError::NotFound -> (404, "not_found", "No encontrado")
     fn parts(&self) -> (StatusCode, &'static str, String) {

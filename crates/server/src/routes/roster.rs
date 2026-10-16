@@ -51,7 +51,7 @@ pub async fn roster(
     let version = since.max(now - OVERLAP_MS);
 
     let rows = sqlx::query(
-        "SELECT code, participant_number, first_name || ' ' || last_name AS name, is_active
+        "SELECT code, participant_number, full_name(first_name, last_name) AS name, is_active
            FROM participant
           WHERE $1 < 0 OR updated_at > from_epoch_ms($1)
           ORDER BY updated_at",

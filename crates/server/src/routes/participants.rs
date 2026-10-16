@@ -63,7 +63,15 @@ pub async fn create(
         user.id,
     )
     .await?;
-    audit(&mut tx, user.id, "create_participant", id).await?;
+    super::audit::record(
+        &mut *tx,
+        user.id,
+        "create_participant",
+        "participant",
+        Some(id.to_string()),
+        None,
+    )
+    .await?;
     tx.commit().await?;
 
     Ok(Msgpack(Saved { id }))
@@ -102,7 +110,15 @@ pub async fn update(
     if done.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
-    audit(&mut tx, user.id, "update_participant", id).await?;
+    super::audit::record(
+        &mut *tx,
+        user.id,
+        "update_participant",
+        "participant",
+        Some(id.to_string()),
+        None,
+    )
+    .await?;
     tx.commit().await?;
 
     Ok(Msgpack(Saved { id }))
@@ -117,7 +133,7 @@ pub async fn tag(
 ) -> ApiResult<Msgpack<TagResponse>> {
     user.require(Permission::RegisterParticipants)?;
     let row = sqlx::query(
-        "SELECT participant_number, first_name || ' ' || last_name AS name, code
+        "SELECT participant_number, full_name(first_name, last_name) AS name, code
            FROM participant WHERE id = $1",
     )
     .bind(id)
@@ -135,7 +151,7 @@ pub async fn tag_by_number(
 ) -> ApiResult<Msgpack<TagResponse>> {
     user.require(Permission::RegisterParticipants)?;
     let row = sqlx::query(
-        "SELECT participant_number, first_name || ' ' || last_name AS name, code
+        "SELECT participant_number, full_name(first_name, last_name) AS name, code
            FROM participant WHERE participant_number = $1",
     )
     .bind(number)
@@ -250,23 +266,4 @@ pub async fn insert(
     .fetch_one(&mut **tx)
     .await?;
     Ok(id)
-}
-
-/// Writes audit entry.
-/// (user 1, "create", 42) -> audit_log row
-async fn audit(
-    tx: &mut Transaction<'static, Postgres>,
-    user_id: i32,
-    action: &str,
-    participant_id: i32,
-) -> ApiResult<()> {
-    sqlx::query(
-        "INSERT INTO audit_log (user_id, action, entity, entity_id) VALUES ($1, $2, 'participant', $3)",
-    )
-    .bind(user_id)
-    .bind(action)
-    .bind(participant_id.to_string())
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }

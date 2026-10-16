@@ -10,6 +10,7 @@ use pm_core::wire::{
 use sqlx::{Postgres, Row, Transaction};
 
 use super::activity::load_current;
+use super::input::{optional_text, required_name};
 use crate::AppState;
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
@@ -229,11 +230,7 @@ pub async fn delete_stage(
 
     let has_points: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM activity a JOIN contest c ON c.id = a.contest_id
-                         WHERE c.stage_id = $1
-                           AND (a.state <> 'pending'
-                                OR EXISTS (SELECT 1 FROM scan s WHERE s.activity_id = a.id)
-                                OR EXISTS (SELECT 1 FROM team_award w WHERE w.activity_id = a.id)
-                                OR EXISTS (SELECT 1 FROM point_audit p WHERE p.activity_id = a.id)))
+                         WHERE c.stage_id = $1 AND activity_used(a.id))
              OR EXISTS (SELECT 1 FROM team t
                          WHERE t.stage_id = $1
                            AND (EXISTS (SELECT 1 FROM team_award w WHERE w.team_id = t.id)
@@ -283,7 +280,15 @@ pub async fn delete_stage(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    audit_delete(&mut tx, user.id, "stage", id, &name).await?;
+    super::audit::record(
+        &mut *tx,
+        user.id,
+        "delete",
+        "stage",
+        Some(id.to_string()),
+        Some(serde_json::json!({ "name": name })),
+    )
+    .await?;
     tx.commit().await?;
     Ok(Msgpack(Saved { id }))
 }
@@ -291,12 +296,7 @@ pub async fn delete_stage(
 /// Validates stage input.
 /// { name: "  " } -> Err("...obligatorio")
 fn check_stage(input: &StageInput) -> ApiResult<String> {
-    let name = input.name.trim().to_owned();
-    if name.is_empty() || name.chars().count() > 100 {
-        return Err(ApiError::BadRequest(
-            "El nombre de la etapa es obligatorio (hasta 100 caracteres)".to_owned(),
-        ));
-    }
+    let name = required_name(&input.name, 100, "El nombre de la etapa")?;
     match (input.grouping, input.block_size) {
         (Grouping::Blocks, Some(n)) if n > 0 => Ok(name),
         (Grouping::Blocks, _) => Err(ApiError::BadRequest(
@@ -328,16 +328,11 @@ pub async fn create_contest(
     )
     .bind(input.stage_id)
     .bind(&name)
-    .bind(clean_description(input.description.as_deref()))
+    .bind(optional_text(input.description.as_deref()))
     .bind(input.sort_order)
     .fetch_one(&mut *tx)
     .await
-    .map_err(|e| match &e {
-        sqlx::Error::Database(db) if db.is_foreign_key_violation() => {
-            ApiError::BadRequest("La etapa no existe".to_owned())
-        }
-        _ => e.into(),
-    })?;
+    .map_err(ApiError::missing_reference("La etapa no existe"))?;
 
     let activity_id: i32 = sqlx::query_scalar(
         "INSERT INTO activity (contest_id, name, sort_order, scoring_mode, fixed_points,
@@ -396,7 +391,7 @@ pub async fn update_contest(
     .bind(id)
     .bind(input.stage_id)
     .bind(&name)
-    .bind(clean_description(input.description.as_deref()))
+    .bind(optional_text(input.description.as_deref()))
     .bind(input.sort_order)
     .execute(&mut *tx)
     .await?;
@@ -446,11 +441,7 @@ pub async fn delete_contest(
 
     let mut tx = state.db.begin().await?;
     let row = sqlx::query(
-        "SELECT c.name, a.id AS activity_id,
-                a.state <> 'pending'
-                OR EXISTS (SELECT 1 FROM scan s WHERE s.activity_id = a.id)
-                OR EXISTS (SELECT 1 FROM team_award w WHERE w.activity_id = a.id)
-                OR EXISTS (SELECT 1 FROM point_audit p WHERE p.activity_id = a.id) AS used
+        "SELECT c.name, a.id AS activity_id, activity_used(a.id) AS used
            FROM contest c JOIN activity a ON a.contest_id = c.id
           WHERE c.id = $1 FOR UPDATE",
     )
@@ -477,7 +468,15 @@ pub async fn delete_contest(
         .execute(&mut *tx)
         .await?;
     let name: String = row.get("name");
-    audit_delete(&mut tx, user.id, "contest", id, &name).await?;
+    super::audit::record(
+        &mut *tx,
+        user.id,
+        "delete",
+        "contest",
+        Some(id.to_string()),
+        Some(serde_json::json!({ "name": name })),
+    )
+    .await?;
     tx.commit().await?;
     Ok(Msgpack(Saved { id }))
 }
@@ -492,28 +491,6 @@ fn only_admin_once_used(user: &AuthUser) -> ApiResult<()> {
             "Esto ya tiene puntos registrados; solo el administrador puede eliminarlo".to_owned(),
         ))
     }
-}
-
-/// Logs a deletion.
-/// (user 1, "stage", 2, "Day 1") -> audit_log row
-async fn audit_delete(
-    tx: &mut Transaction<'static, Postgres>,
-    user_id: i32,
-    entity: &str,
-    id: i32,
-    name: &str,
-) -> ApiResult<()> {
-    sqlx::query(
-        "INSERT INTO audit_log (user_id, action, entity, entity_id, detail)
-         VALUES ($1, 'delete', $2, $3, jsonb_build_object('name', $4::TEXT))",
-    )
-    .bind(user_id)
-    .bind(entity)
-    .bind(id.to_string())
-    .bind(name)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }
 
 /// Detects scoring change.
@@ -599,12 +576,7 @@ fn fixed_points(input: &ContestInput) -> Option<i32> {
 /// Validates contest input.
 /// { name: "Relay", ladder: [-1] } -> Err("...sin valores negativos")
 fn check_contest(input: &ContestInput) -> ApiResult<String> {
-    let name = input.name.trim().to_owned();
-    if name.is_empty() || name.chars().count() > 100 {
-        return Err(ApiError::BadRequest(
-            "El nombre del concurso es obligatorio (hasta 100 caracteres)".to_owned(),
-        ));
-    }
+    let name = required_name(&input.name, 100, "El nombre del concurso")?;
     if input.ladder.len() > MAX_LADDER || input.ladder.iter().any(|&p| p < 0) {
         return Err(ApiError::BadRequest(format!(
             "La tabla de puntos admite hasta {MAX_LADDER} puestos, sin valores negativos"
@@ -621,12 +593,4 @@ fn check_contest(input: &ContestInput) -> ApiResult<String> {
         ));
     }
     Ok(name)
-}
-
-/// Cleans optional description.
-/// Some("  ") -> None, Some(" Fun ") -> Some("Fun")
-fn clean_description(text: Option<&str>) -> Option<String> {
-    text.map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
 }

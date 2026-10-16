@@ -2,18 +2,19 @@
 //! [decision 17].
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use pm_core::wire::{
-    ActivityKind, ActivityStatus, ControlResponse, ControlStatus, CurrentActivity, Permission,
-    Saved,
+    ActivityStatus, ContestKind, ControlResponse, ControlStatus, CurrentActivity, Permission, Saved,
 };
 use sqlx::{PgPool, Row};
 
 use crate::AppState;
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
-use crate::middleware::now_ms;
+use crate::middleware::{not_modified, now_ms};
 use crate::msgpack::Msgpack;
 
 /// Loads running activity.
@@ -37,17 +38,16 @@ pub async fn load_activity(db: &PgPool, id: Option<i32>) -> ApiResult<Option<Cur
     .fetch_optional(db)
     .await?;
 
-    Ok(row.map(|r| CurrentActivity {
-        id: r.get("id"),
-        name: r.get("name"),
-        kind: if r.get::<String, _>("mode") == "manual" {
-            ActivityKind::Team
-        } else {
-            ActivityKind::Scan
-        },
-        stage_name: r.get("stage_name"),
-        started_at_ms: r.get::<Option<i64>, _>("started_at_ms").unwrap_or(0),
-    }))
+    row.map(|r| {
+        Ok(CurrentActivity {
+            id: r.get("id"),
+            name: r.get("name"),
+            kind: ContestKind::from_sql(r.get("mode"))?.into(),
+            stage_name: r.get("stage_name"),
+            started_at_ms: r.get::<Option<i64>, _>("started_at_ms").unwrap_or(0),
+        })
+    })
+    .transpose()
 }
 
 /// Answers running check.
@@ -58,26 +58,27 @@ pub async fn current(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let current = load_current(&state.db).await?;
-    let etag = match &current {
-        Some(a) => format!("\"a{}\"", a.id),
+    // From everything the phone shows, not just the id: an activity reset
+    // and started again keeps its id but not its start time, and a rename
+    // keeps both. A tag on the id alone would hide those from the phone.
+    let tag = match &current {
+        Some(a) => {
+            let mut h = DefaultHasher::new();
+            (a.id, a.started_at_ms, &a.name, &a.stage_name, a.kind as u8).hash(&mut h);
+            format!("\"a{:016x}\"", h.finish())
+        }
         None => "\"none\"".to_owned(),
     };
-    let etag_value = HeaderValue::from_str(&etag).expect("etag is ASCII");
-
-    let unchanged = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == etag);
-
-    if unchanged {
-        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag_value)]).into_response());
+    let etag = HeaderValue::from_str(&tag).map_err(|e| ApiError::Internal(e.into()))?;
+    if let Some(unchanged) = not_modified(&headers, &etag) {
+        return Ok(unchanged);
     }
 
     let body = Msgpack(ActivityStatus {
         current,
         server_time_ms: now_ms(),
     });
-    Ok(([(header::ETAG, etag_value)], body).into_response())
+    Ok(([(header::ETAG, etag)], body).into_response())
 }
 
 /// Starts an activity.
@@ -109,13 +110,7 @@ pub async fn reset(
 ) -> ApiResult<Msgpack<Saved>> {
     user.require_admin()?;
     let mut tx = state.db.begin().await?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM activity WHERE id = $1)")
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !exists {
-        return Err(ApiError::NotFound);
-    }
+    ensure_activity(&mut *tx, id).await?;
     sqlx::query("SELECT reset_activity($1, $2)")
         .bind(id)
         .bind(user.id)
@@ -141,13 +136,7 @@ async fn control(
 ) -> ApiResult<Msgpack<ControlResponse>> {
     user.require(Permission::ManageSchedule)?;
 
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM activity WHERE id = $1)")
-        .bind(activity_id)
-        .fetch_one(&state.db)
-        .await?;
-    if !exists {
-        return Err(crate::ApiError::NotFound);
-    }
+    ensure_activity(&state.db, activity_id).await?;
 
     let query = match action {
         Control::Start => sqlx::query_scalar("SELECT status FROM start_activity($1, $2)"),
@@ -163,4 +152,19 @@ async fn control(
         status: ControlStatus::from_sql(&status)?,
         current: load_current(&state.db).await?,
     }))
+}
+
+/// Refuses an activity id that does not exist, before a point function would
+/// fail on it with an internal error.
+/// (db, 999) -> Err(NotFound)
+async fn ensure_activity<'e>(db: impl sqlx::PgExecutor<'e>, id: i32) -> ApiResult<()> {
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM activity WHERE id = $1)")
+        .bind(id)
+        .fetch_one(db)
+        .await?;
+    if exists {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound)
+    }
 }

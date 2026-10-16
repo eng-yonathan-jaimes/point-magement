@@ -5,8 +5,8 @@
 //! sending the same scan twice, after a lost response or a crash, can never
 //! count twice.
 //!
-//! The id is a ULID: 16 random-and-time bytes that convert losslessly to the
-//! `UUID` column the database uses.
+//! The id is 16 random bytes, which convert losslessly to the `UUID` column
+//! the database uses. Nothing depends on their order.
 
 use core::fmt::Write as _;
 
@@ -15,9 +15,16 @@ pub type ClientScanId = [u8; 16];
 
 /// Mints scan id.
 /// () -> [0x01, 0x92, ...16 bytes]
+///
+/// # Panics
+///
+/// If the system has no random source, where no id could be safe anyway.
 #[must_use]
 pub fn new_client_scan_id() -> ClientScanId {
-    ulid::Ulid::generate().0.to_be_bytes()
+    let mut id = [0u8; 16];
+    // The system's random source; on the phones it never fails.
+    getrandom::fill(&mut id).expect("the system random source is available");
+    id
 }
 
 /// Formats UUID text.

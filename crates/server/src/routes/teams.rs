@@ -8,6 +8,7 @@ use pm_core::wire::{
     TeamBoard, TeamCard,
 };
 use serde::Deserialize;
+use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Row};
 
 use super::activity::load_activity;
@@ -58,7 +59,7 @@ pub async fn board(
                 (SELECT COUNT(*) FROM v_team_member m WHERE m.team_id = t.id)::INT AS members,
                 ta.points AS award_points, ta.position AS award_position,
                 ta.member_count AS award_members,
-                u.first_name || ' ' || u.last_name AS award_by,
+                full_name(u.first_name, u.last_name) AS award_by,
                 epoch_ms(ta.created_at) AS award_at_ms
            FROM activity a
            JOIN contest c ON c.id = a.contest_id
@@ -80,15 +81,7 @@ pub async fn board(
         team_id: r.get("id"),
         name: r.get("name"),
         members: r.get("members"),
-        award: r
-            .get::<Option<i32>, _>("award_points")
-            .map(|points| AwardInfo {
-                points,
-                position: r.get("award_position"),
-                members: r.get("award_members"),
-                by: r.get("award_by"),
-                at_ms: r.get("award_at_ms"),
-            }),
+        award: award_from(&r),
     })
     .collect();
 
@@ -138,8 +131,10 @@ pub async fn award(
 /// (activity 4, team 3) -> Some(AwardInfo { points: 30, .. })
 async fn load_award(db: &PgPool, activity_id: i32, team_id: i32) -> ApiResult<Option<AwardInfo>> {
     Ok(sqlx::query(
-        "SELECT ta.points, ta.position, ta.member_count,
-                u.first_name || ' ' || u.last_name AS by, epoch_ms(ta.created_at) AS at_ms
+        "SELECT ta.points AS award_points, ta.position AS award_position,
+                ta.member_count AS award_members,
+                full_name(u.first_name, u.last_name) AS award_by,
+                epoch_ms(ta.created_at) AS award_at_ms
            FROM team_award ta JOIN app_user u ON u.id = ta.user_id
           WHERE ta.activity_id = $1 AND ta.team_id = $2",
     )
@@ -147,11 +142,19 @@ async fn load_award(db: &PgPool, activity_id: i32, team_id: i32) -> ApiResult<Op
     .bind(team_id)
     .fetch_optional(db)
     .await?
-    .map(|r| AwardInfo {
-        points: r.get("points"),
-        position: r.get("position"),
-        members: r.get("member_count"),
-        by: r.get("by"),
-        at_ms: r.get("at_ms"),
-    }))
+    .and_then(|r| award_from(&r)))
+}
+
+/// Reads a team result from a row's `award_*` columns; none when the team
+/// has no result yet.
+/// row { award_points: 30, award_position: 1, .. } -> Some(AwardInfo { points: 30, .. })
+fn award_from(r: &PgRow) -> Option<AwardInfo> {
+    r.get::<Option<i32>, _>("award_points")
+        .map(|points| AwardInfo {
+            points,
+            position: r.get("award_position"),
+            members: r.get("award_members"),
+            by: r.get("award_by"),
+            at_ms: r.get("award_at_ms"),
+        })
 }

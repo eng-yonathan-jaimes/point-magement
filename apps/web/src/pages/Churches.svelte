@@ -1,8 +1,7 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { onChange } from "../lib/live";
+  import { liveLoad } from "../lib/live";
   import { getList, post } from "../lib/api";
-  import { orNull } from "../lib/format";
+  import { orNull, errorText } from "../lib/format";
   import type { Church, Saved } from "../lib/types";
 
   let churches = $state<Church[]>([]);
@@ -18,13 +17,10 @@
     try {
       churches = await getList<Church>("Church", "/v1/churches");
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     }
   }
-  onMount(() => {
-    void load();
-    return onChange(["churches"], load);
-  });
+  liveLoad(["churches"], load);
 
   /**
    * Saves church form.
@@ -41,7 +37,7 @@
       form = null;
       await load();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }

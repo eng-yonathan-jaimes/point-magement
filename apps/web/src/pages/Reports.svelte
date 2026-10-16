@@ -1,10 +1,10 @@
 <script lang="ts">
+  import { errorText } from "../lib/format";
   // Exports and reports (Phase 3): the event in numbers, the churches
   // ranked, and the whole event as one Excel workbook to keep. Live, like
   // every screen; printable for announcing the churches' standings.
-  import { onMount } from "svelte";
   import { download, get } from "../lib/api";
-  import { onChange } from "../lib/live";
+  import { liveLoad } from "../lib/live";
   import type { EventSummary } from "../lib/types";
 
   let summary = $state<EventSummary | null>(null);
@@ -24,13 +24,10 @@
       summary = await get<EventSummary>("EventSummary", "/v1/reports/summary");
       error = "";
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     }
   }
-  onMount(() => {
-    void load();
-    return onChange(["scores", "participants", "churches", "schedule", "activity", "teams"], load);
-  });
+  liveLoad(["scores", "participants", "churches", "schedule", "activity", "teams"], load);
 
   /**
    * Downloads the workbook, named with today's date.
@@ -43,7 +40,7 @@
       const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/Bogota" });
       await download("/v1/reports/event.xlsx", `evento-${today}.xlsx`);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }

@@ -2,10 +2,9 @@
   // Where a user is logged in, and closing a session from afar: a lost or
   // handed-back phone is cut off at once and returns to its login screen
   // within seconds. Admin only, like the server.
-  import { onMount } from "svelte";
   import { getList, post } from "./api";
-  import { deviceName, when } from "./format";
-  import { onChange } from "./live";
+  import { deviceName, when, errorText } from "./format";
+  import { liveLoad } from "./live";
   import type { Saved, SessionInfo, User } from "./types";
 
   let { user, onclose }: { user: User; onclose: () => void } = $props();
@@ -23,13 +22,10 @@
     try {
       sessions = await getList<SessionInfo>("SessionInfo", `/v1/users/${user.id}/sessions`);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     }
   }
-  onMount(() => {
-    void load();
-    return onChange(["users"], load);
-  });
+  liveLoad(["users"], load);
 
   /**
    * Closes one session after asking.
@@ -48,7 +44,7 @@
       message = `Se cerró la sesión en ${where}`;
       await load();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }

@@ -11,14 +11,13 @@ description = "Windows desktop shell, built on Tauri."
 workspace = true
 
 [lib]
-# Tauri builds the app logic as a library so the same code can be driven
-# from the desktop binary and from a mobile target later.
+# The window setup lives in a library that src/main.rs calls, as Tauri lays
+# it out. Desktop only: the phone app is native Kotlin, not Tauri.
 name = "pm_windows_lib"
-crate-type = ["staticlib", "cdylib", "lib"]
+crate-type = ["lib"]
 
 [build-dependencies]
 tauri-build = { version = "2.6.3", features = ["codegen"] }
 
 [dependencies]
 tauri = { version = "2.11.6", features = [] }
-tauri-plugin-opener = "2.5.5"

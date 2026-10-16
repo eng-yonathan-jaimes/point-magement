@@ -4,6 +4,7 @@ use axum::extract::{Path, State};
 use pm_core::wire::{Church, ChurchInput, Permission, Saved};
 use sqlx::Row;
 
+use super::input::{optional_text, required_name};
 use crate::AppState;
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
@@ -72,17 +73,6 @@ pub async fn update(
 /// Cleans church input.
 /// ("  Central ", Some("")) -> ("Central", None)
 fn clean(input: &ChurchInput) -> ApiResult<(String, Option<String>)> {
-    let name = input.name.trim().to_owned();
-    if name.is_empty() || name.chars().count() > 150 {
-        return Err(ApiError::BadRequest(
-            "El nombre de la iglesia es obligatorio (hasta 150 caracteres)".to_owned(),
-        ));
-    }
-    let address = input
-        .address
-        .as_deref()
-        .map(str::trim)
-        .filter(|a| !a.is_empty())
-        .map(str::to_owned);
-    Ok((name, address))
+    let name = required_name(&input.name, 150, "El nombre de la iglesia")?;
+    Ok((name, optional_text(input.address.as_deref())))
 }

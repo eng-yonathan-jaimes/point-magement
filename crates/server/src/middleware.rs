@@ -1,7 +1,7 @@
 //! Request and response plumbing shared by every endpoint.
 
 use axum::extract::Request;
-use axum::http::{HeaderValue, Method};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use pm_core::wire::{PROTOCOL_HEADER, PROTOCOL_VERSION, SERVER_TIME_HEADER};
@@ -51,4 +51,13 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Answers a conditional GET: "not modified", with no body, when the client
+/// already holds version `etag`; otherwise the caller sends the full answer
+/// with that tag. On a slow connection most polls end here.
+/// (If-None-Match "\"a7\"", "\"a7\"") -> Some(304 response)
+pub fn not_modified(headers: &HeaderMap, etag: &HeaderValue) -> Option<Response> {
+    (headers.get(header::IF_NONE_MATCH) == Some(etag))
+        .then(|| (StatusCode::NOT_MODIFIED, [(header::ETAG, etag.clone())]).into_response())
 }

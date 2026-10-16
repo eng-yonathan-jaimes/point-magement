@@ -6,20 +6,29 @@
 // fetch() is used rather than EventSource, which cannot send the login
 // header or the protocol header.
 
-import { API_URL, PROTOCOL_VERSION, getToken } from "./api";
+import { onMount } from "svelte";
+import { API_URL, baseHeaders, getToken } from "./api";
 
 /** Mirrors `Topic` in crates/server/src/events.rs. */
-export type Topic = "activity" | "schedule" | "teams" | "scores" | "participants" | "churches" | "users";
+export const TOPICS = ["activity", "schedule", "teams", "scores", "participants", "churches", "users"] as const;
+export type Topic = (typeof TOPICS)[number];
 
 /** A burst of notices, such as ten phones scanning at once, causes one reload. */
 const SETTLE_MS = 250;
 const RETRY_MIN_MS = 1_000;
 const RETRY_MAX_MS = 15_000;
+/** The server sends a keep-alive every 20 s; this long with nothing means
+ * the connection died without closing (sleep, Wi-Fi change). Reconnecting
+ * reloads every screen, so nothing is left stale. */
+const SILENT_MS = 60_000;
 
 interface Listener {
   topics: Set<Topic>;
   reload: () => unknown;
   timer?: ReturnType<typeof setTimeout>;
+  /** A reload is running; another notice waits for it. */
+  running?: boolean;
+  again?: boolean;
 }
 
 const listeners = new Set<Listener>();
@@ -50,11 +59,33 @@ function notify(topic: string): void {
   for (const l of listeners) {
     if (topic !== "all" && !l.topics.has(topic as Topic)) continue;
     if (l.timer !== undefined) continue;
-    l.timer = setTimeout(() => {
-      l.timer = undefined;
-      void l.reload();
-    }, SETTLE_MS);
+    schedule(l);
   }
+}
+
+/**
+ * Runs a reload after the settle time, never two at once for one screen.
+ * notice during a reload -> one more reload when it ends
+ */
+function schedule(l: Listener): void {
+  l.timer = setTimeout(() => {
+    l.timer = undefined;
+    if (l.running) {
+      l.again = true;
+      return;
+    }
+    l.running = true;
+    void Promise.resolve()
+      .then(l.reload)
+      .catch(() => {})
+      .finally(() => {
+        l.running = false;
+        if (l.again && listeners.has(l)) {
+          l.again = false;
+          schedule(l);
+        }
+      });
+  }, SETTLE_MS);
 }
 
 /**
@@ -101,9 +132,27 @@ async function keepListening(signal: AbortSignal): Promise<void> {
  * "event: change\ndata: scores" -> notify("scores")
  */
 async function listen(signal: AbortSignal, connected: () => void): Promise<void> {
-  const headers: Record<string, string> = { "x-pm-protocol": PROTOCOL_VERSION };
-  if (streamToken) headers.authorization = `Bearer ${streamToken}`;
-  const resp = await fetch(`${API_URL}/v1/events`, { headers, signal, cache: "no-store" });
+  const connection = new AbortController();
+  const end = () => connection.abort();
+  signal.addEventListener("abort", end, { once: true });
+  let watchdog = setTimeout(end, SILENT_MS);
+  try {
+    await read(connection.signal, connected, () => {
+      clearTimeout(watchdog);
+      watchdog = setTimeout(end, SILENT_MS);
+    });
+  } finally {
+    clearTimeout(watchdog);
+    signal.removeEventListener("abort", end);
+  }
+}
+
+async function read(signal: AbortSignal, connected: () => void, alive: () => void): Promise<void> {
+  const resp = await fetch(`${API_URL}/v1/events`, {
+    headers: baseHeaders(streamToken),
+    signal,
+    cache: "no-store",
+  });
   if (!resp.ok || !resp.body) throw new Error(`events: ${resp.status}`);
 
   const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -111,6 +160,7 @@ async function listen(signal: AbortSignal, connected: () => void): Promise<void>
   for (;;) {
     const { value, done } = await reader.read();
     if (done) return;
+    alive();
     buf += value;
     for (let end = buf.indexOf("\n\n"); end >= 0; end = buf.indexOf("\n\n")) {
       const lines = buf.slice(0, end).split("\n");
@@ -134,14 +184,24 @@ async function listen(signal: AbortSignal, connected: () => void): Promise<void>
  */
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        resolve();
-      },
-      { once: true },
-    );
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+/**
+ * Loads now and again on every change to `topics`, while the calling
+ * component is on screen. Call it while the component is being created.
+ * (["churches"], load) -> load() now, and on each "churches"
+ */
+export function liveLoad(topics: readonly Topic[], load: () => unknown): void {
+  onMount(() => {
+    void load();
+    return onChange([...topics], load);
   });
 }

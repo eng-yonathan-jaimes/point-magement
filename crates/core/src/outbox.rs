@@ -6,8 +6,7 @@
 //! server answers, and retries reuse the same client scan id, so the server
 //! can never count it twice.
 //!
-//! Finished scans are kept with their result, so the scan screen can show
-//! recent history and the "sync issues" list.
+//! An answered scan keeps its status, so it is never sent again.
 
 use std::path::Path;
 
@@ -15,9 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{Error, Result};
 use crate::ids::ClientScanId;
-use crate::wire::{
-    self, MAX_SCAN_BATCH, RosterResponse, ScanBatch, ScanRequest, ScanResult, ScanStatus, Source,
-};
+use crate::wire::{MAX_SCAN_BATCH, RosterResponse, ScanBatch, ScanRequest, ScanResult, Source};
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -30,8 +27,9 @@ CREATE TABLE IF NOT EXISTS outbox (
     source          INTEGER NOT NULL,
     tapped_at_ms    INTEGER NOT NULL,
     queued_at_ms    INTEGER NOT NULL,
-    status          INTEGER,          -- NULL while pending, else wire::ScanStatus
-    result          BLOB              -- the encoded wire::ScanResult
+    -- NULL while pending, else wire::ScanStatus. Older installs also have a
+    -- `result` column from a removed feature; it stays empty.
+    status          INTEGER
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS outbox_pending_idx
@@ -48,6 +46,9 @@ CREATE TABLE IF NOT EXISTS roster (
     name    TEXT    NOT NULL,
     active  INTEGER NOT NULL
 ) STRICT;
+
+-- Looking up the number typed on the keypad.
+CREATE INDEX IF NOT EXISTS roster_number_idx ON roster (number);
 
 CREATE TABLE IF NOT EXISTS meta (
     key    TEXT PRIMARY KEY,
@@ -176,16 +177,11 @@ impl Outbox {
         let tx = self.conn.transaction().map_err(|e| sql(&e))?;
         {
             let mut stmt = tx
-                .prepare("UPDATE outbox SET status = ?2, result = ?3 WHERE client_scan_id = ?1")
+                .prepare("UPDATE outbox SET status = ?2 WHERE client_scan_id = ?1")
                 .map_err(|e| sql(&e))?;
             for r in results {
-                let encoded = wire::encode("ScanResult", r)?;
-                stmt.execute(params![
-                    r.client_scan_id.as_slice(),
-                    r.status as u8,
-                    encoded
-                ])
-                .map_err(|e| sql(&e))?;
+                stmt.execute(params![r.client_scan_id.as_slice(), r.status as u8])
+                    .map_err(|e| sql(&e))?;
             }
         }
         tx.commit().map_err(|e| sql(&e))
@@ -203,37 +199,6 @@ impl Outbox {
             )
             .map_err(|e| sql(&e))?;
         Ok(u64::try_from(n).unwrap_or(0))
-    }
-
-    /// Lists problem scans.
-    /// limit 10 -> [duplicate, unknown_code, ...]
-    pub fn issues(&self, limit: usize) -> Result<Vec<ScanResult>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT result FROM outbox
-                 WHERE status IN (?1, ?2, ?3)
-                 ORDER BY tapped_at_ms DESC
-                 LIMIT ?4",
-            )
-            .map_err(|e| sql(&e))?;
-        let rows = stmt
-            .query_map(
-                params![
-                    ScanStatus::Duplicate as u8,
-                    ScanStatus::UnknownCode as u8,
-                    ScanStatus::NoActiveActivity as u8,
-                    i64::try_from(limit).unwrap_or(i64::MAX)
-                ],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .map_err(|e| sql(&e))?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(wire::decode("ScanResult", &row.map_err(|e| sql(&e))?)?);
-        }
-        Ok(out)
     }
 
     /// Saves roster download.
@@ -360,6 +325,7 @@ fn sql(e: &rusqlite::Error) -> Error {
 mod tests {
     use super::*;
     use crate::ids::new_client_scan_id;
+    use crate::wire::ScanStatus;
 
     fn tap(code: u8, at: i64) -> ScanRequest {
         ScanRequest {
@@ -446,31 +412,6 @@ mod tests {
             "read before it started"
         );
         assert!(!q.seen_since(&[8; 16], 0).unwrap());
-    }
-
-    #[test]
-    fn issues_list_only_what_needs_attention() {
-        let mut q = Outbox::open_in_memory().unwrap();
-        let fine = tap(1, 1);
-        let dup = tap(2, 2);
-        let unknown = tap(3, 3);
-        for s in [&fine, &dup, &unknown] {
-            q.enqueue(s, 0).unwrap();
-        }
-        q.apply_results(&[
-            answer(&fine, ScanStatus::Ok),
-            answer(&dup, ScanStatus::Duplicate),
-            answer(&unknown, ScanStatus::UnknownCode),
-        ])
-        .unwrap();
-
-        let issues: Vec<_> = q
-            .issues(10)
-            .unwrap()
-            .into_iter()
-            .map(|r| r.status)
-            .collect();
-        assert_eq!(issues, vec![ScanStatus::UnknownCode, ScanStatus::Duplicate]);
     }
 
     #[test]

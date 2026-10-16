@@ -92,15 +92,14 @@ pub async fn import(
         imported += 1;
     }
 
-    sqlx::query(
-        "INSERT INTO audit_log (user_id, action, entity, detail)
-         VALUES ($1, 'import_participants', 'participant',
-                 jsonb_build_object('file', $2::TEXT, 'rows', $3::INT))",
+    super::audit::record(
+        &mut *tx,
+        user.id,
+        "import_participants",
+        "participant",
+        None,
+        Some(serde_json::json!({ "file": req.file_name, "rows": imported })),
     )
-    .bind(user.id)
-    .bind(&req.file_name)
-    .bind(imported)
-    .execute(&mut *tx)
     .await?;
     tx.commit().await?;
 

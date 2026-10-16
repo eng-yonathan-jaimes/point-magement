@@ -2,16 +2,14 @@
   // What happened, for the admin (plan 4.17): every change put in words,
   // and every change of points across everyone. Newest first, page by page,
   // and live: something done on any phone or screen appears here at once.
-  import { onMount } from "svelte";
   import { getList } from "../lib/api";
-  import { entrySourceLabel, when } from "../lib/format";
-  import { onChange, type Topic } from "../lib/live";
+  import { entrySourceLabel, when, errorText } from "../lib/format";
+  import { TOPICS, liveLoad } from "../lib/live";
   import type { AuditEntry, PointFeedEntry } from "../lib/types";
 
   /** Rows per page; matches the server. */
   const PAGE = 100;
   /** Anything can add a line here. */
-  const EVERYTHING: Topic[] = ["activity", "schedule", "teams", "scores", "participants", "churches", "users"];
 
   let tab = $state<"changes" | "points">("changes");
   let manualOnly = $state(false);
@@ -57,7 +55,7 @@
       }
       error = "";
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     }
   }
 
@@ -78,7 +76,7 @@
         more = page.length === PAGE;
       }
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }
@@ -96,10 +94,7 @@
     void load();
   }
 
-  onMount(() => {
-    void load();
-    return onChange(EVERYTHING, load);
-  });
+  liveLoad(TOPICS, load);
 </script>
 
 <section class="stack">

@@ -1,8 +1,7 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { onChange } from "../lib/live";
+  import { liveLoad } from "../lib/live";
   import { get, getList, post } from "../lib/api";
-  import { orNull, permissionLabel } from "../lib/format";
+  import { orNull, permissionLabel, errorText } from "../lib/format";
   import Modal from "../lib/Modal.svelte";
   import PasswordInput from "../lib/PasswordInput.svelte";
   import Sessions from "../lib/Sessions.svelte";
@@ -34,13 +33,10 @@
         get<Schedule>("Schedule", "/v1/schedule"),
       ]);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     }
   }
-  onMount(() => {
-    void load();
-    return onChange(["users", "schedule"], load);
-  });
+  liveLoad(["users", "schedule"], load);
 
   const teamName = $derived(
     new Map(
@@ -138,7 +134,7 @@
       form = null;
       await load();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }

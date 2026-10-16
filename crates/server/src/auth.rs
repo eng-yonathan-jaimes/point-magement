@@ -91,17 +91,25 @@ impl FromRequestParts<AppState> for AuthUser {
             .ok_or(ApiError::Unauthorized)?;
 
         // One round trip: validate the session and note that it was used.
+        // Noting it is a write, which every read would otherwise wait on;
+        // once a minute is plenty for "last used".
         let row = sqlx::query(
-            "UPDATE session s SET last_seen_at = now()
-               FROM app_user u
-              WHERE s.token_hash = $1
-                AND s.revoked_at IS NULL
-                AND s.expires_at > now()
-                AND u.id = s.user_id
-                AND u.is_active
-          RETURNING s.id AS session_id, u.id AS user_id, u.role::TEXT AS role,
-                    ARRAY(SELECT up.permission::TEXT FROM user_permission up
-                           WHERE up.user_id = u.id ORDER BY 1) AS permissions",
+            "WITH found AS (
+                 SELECT s.id, s.user_id, s.last_seen_at, u.role::TEXT AS role,
+                        ARRAY(SELECT up.permission::TEXT FROM user_permission up
+                               WHERE up.user_id = u.id ORDER BY 1) AS permissions
+                   FROM session s
+                   JOIN app_user u ON u.id = s.user_id
+                  WHERE s.token_hash = $1
+                    AND s.revoked_at IS NULL
+                    AND s.expires_at > now()
+                    AND u.is_active
+             ), touched AS (
+                 UPDATE session SET last_seen_at = now()
+                  WHERE id IN (SELECT id FROM found
+                                WHERE last_seen_at < now() - INTERVAL '1 minute')
+             )
+             SELECT id AS session_id, user_id, role, permissions FROM found",
         )
         .bind(token_hash(token))
         .fetch_optional(&state.db)
@@ -174,7 +182,7 @@ pub fn permissions_from_sql(texts: &[String]) -> ApiResult<Vec<Permission>> {
 /// user 3 -> Me { username: "ana", .. }
 pub async fn load_me(db: &PgPool, user_id: i32) -> ApiResult<Me> {
     let row = sqlx::query(
-        "SELECT u.id, u.first_name || ' ' || u.last_name AS display_name,
+        "SELECT u.id, full_name(u.first_name, u.last_name) AS display_name,
                 u.role::TEXT AS role, u.access_code_hash,
                 ARRAY(SELECT up.permission::TEXT FROM user_permission up
                        WHERE up.user_id = u.id ORDER BY 1) AS permissions

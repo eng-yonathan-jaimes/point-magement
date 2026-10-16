@@ -17,6 +17,7 @@ use pm_core::wire::{
     Schedule, SessionInfo, Source, StageInput, TagResponse, TeamAwardRequest, TeamAwardResponse,
     TeamBoard, User, UserInput,
 };
+use pm_server::middleware::now_ms;
 use pm_server::{AppState, app};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -153,8 +154,9 @@ impl Client {
     }
 }
 
-/// An admin in a fresh database, logged in.
-async fn admin(pool: &PgPool) -> Client {
+/// Puts the first admin, "admin" / "clave-admin-1", straight into the
+/// database, as `create-admin` does.
+async fn seed_admin(pool: &PgPool) {
     let hash = pm_core::secret::hash("clave-admin-1").unwrap();
     sqlx::query(
         "INSERT INTO app_user (first_name, last_name, username, password_hash, role)
@@ -164,6 +166,11 @@ async fn admin(pool: &PgPool) -> Client {
     .execute(pool)
     .await
     .unwrap();
+}
+
+/// An admin in a fresh database, logged in.
+async fn admin(pool: &PgPool) -> Client {
+    seed_admin(pool).await;
     Client::login(pool, "admin", "clave-admin-1").await
 }
 
@@ -240,6 +247,21 @@ async fn activity_of(admin: &Client, name: &str) -> i32 {
         .expect("contest exists")
 }
 
+async fn start(admin: &Client, activity: i32) {
+    admin
+        .post(&format!("/v1/activities/{activity}/start"), &())
+        .await
+        .ok::<ControlResponse>();
+}
+
+/// One stage with one ranked race, "Carrera", already running.
+async fn start_race(admin: &Client, ladder: &[i32]) {
+    let s1 = stage(admin, "Etapa 1", Grouping::Individual, None).await;
+    contest(admin, s1, "Carrera", ContestKind::RankedScan, ladder).await;
+    let activity = activity_of(admin, "Carrera").await;
+    start(admin, activity).await;
+}
+
 async fn code_of(pool: &PgPool, number: i32) -> [u8; 16] {
     let hex: String =
         sqlx::query_scalar("SELECT code FROM participant WHERE participant_number = $1")
@@ -257,16 +279,6 @@ fn tap(code: [u8; 16]) -> ScanRequest {
         source: Source::Nfc,
         tapped_at_ms: now_ms(),
     }
-}
-
-fn now_ms() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap()
 }
 
 // ------------------------------------------------------------ protocol
@@ -609,10 +621,7 @@ async fn scoring_is_locked_once_an_activity_starts(pool: PgPool) {
         .await
         .ok::<Saved>();
 
-    admin
-        .post(&format!("/v1/activities/{activity}/start"), &())
-        .await
-        .ok::<ControlResponse>();
+    start(&admin, activity).await;
 
     input.ladder = vec![100, 40];
     let (status, _) = admin
@@ -666,10 +675,7 @@ async fn the_admin_can_reset_or_delete_even_after_points(pool: PgPool) {
         .unwrap()
     };
     let run_and_award = || async {
-        admin
-            .post(&format!("/v1/activities/{race}/start"), &())
-            .await
-            .ok::<ControlResponse>();
+        start(&admin, race).await;
         let award = TeamAwardRequest {
             client_request_id: new_client_scan_id(),
             activity_id: race,
@@ -902,10 +908,7 @@ async fn staff_enter_results_only_for_their_teams(pool: PgPool) {
     let board: TeamBoard = staff.get("/v1/teams/board").await.ok();
     assert!(board.activity.is_none() && board.teams.is_empty());
 
-    admin
-        .post(&format!("/v1/activities/{activity}/start"), &())
-        .await
-        .ok::<ControlResponse>();
+    start(&admin, activity).await;
 
     let board: TeamBoard = staff.get("/v1/teams/board").await.ok();
     assert_eq!(board.teams.len(), 1, "only the assigned team");
@@ -1263,13 +1266,7 @@ async fn only_the_manual_points_permission_changes_points_by_hand(pool: PgPool) 
 async fn a_mistaken_scan_can_be_cancelled(pool: PgPool) {
     let admin = admin(&pool).await;
     people(&admin, 2).await;
-    let s1 = stage(&admin, "Etapa 1", Grouping::Individual, None).await;
-    contest(&admin, s1, "Carrera", ContestKind::RankedScan, &[10, 9]).await;
-    let activity = activity_of(&admin, "Carrera").await;
-    admin
-        .post(&format!("/v1/activities/{activity}/start"), &())
-        .await
-        .ok::<ControlResponse>();
+    start_race(&admin, &[10, 9]).await;
 
     let wrong = ScanRequest {
         source: Source::Typed,
@@ -1351,8 +1348,8 @@ async fn an_admin_can_log_out_a_lost_phone(pool: PgPool) {
     let ana = users.iter().find(|u| u.username == "ana").unwrap().id;
     let sessions_of = format!("/v1/users/{ana}/sessions");
 
-    // Most recently used first: the phone, which just asked something.
-    phone.get("/v1/auth/me").await.ok::<Me>();
+    // Most recently used first: the phone, which logged in last. Use within
+    // a minute of the last does not move a session (auth.rs).
     let sessions: Vec<SessionInfo> = admin.get(&sessions_of).await.ok();
     assert_eq!(sessions.len(), 2);
     let lost = sessions[0].id;
@@ -1385,13 +1382,7 @@ async fn an_admin_can_log_out_a_lost_phone(pool: PgPool) {
 async fn the_admin_sees_what_happened_in_words(pool: PgPool) {
     let admin = admin(&pool).await;
     people(&admin, 1).await;
-    let s1 = stage(&admin, "Etapa 1", Grouping::Individual, None).await;
-    contest(&admin, s1, "Carrera", ContestKind::RankedScan, &[10]).await;
-    let activity = activity_of(&admin, "Carrera").await;
-    admin
-        .post(&format!("/v1/activities/{activity}/start"), &())
-        .await
-        .ok::<ControlResponse>();
+    start_race(&admin, &[10]).await;
     let id = id_of(&pool, 1).await;
     admin
         .post(
@@ -1455,13 +1446,7 @@ async fn the_admin_gets_the_event_in_numbers_and_in_excel(pool: PgPool) {
         };
         admin.post("/v1/participants", &input).await.ok::<Saved>();
     }
-    let s1 = stage(&admin, "Etapa 1", Grouping::Individual, None).await;
-    contest(&admin, s1, "Carrera", ContestKind::RankedScan, &[10, 9]).await;
-    let activity = activity_of(&admin, "Carrera").await;
-    admin
-        .post(&format!("/v1/activities/{activity}/start"), &())
-        .await
-        .ok::<ControlResponse>();
+    start_race(&admin, &[10, 9]).await;
     admin
         .post(
             "/v1/scans",
@@ -1573,26 +1558,15 @@ async fn the_api_runs_the_event_on_a_role_that_cannot_touch_points(pool: PgPool)
         .await
         .unwrap();
 
-    // Only the first admin is put in by the owner, as `create-admin` does.
-    let hash = pm_core::secret::hash("clave-admin-1").unwrap();
-    sqlx::query(
-        "INSERT INTO app_user (first_name, last_name, username, password_hash, role)
-         VALUES ('Ada', 'Admin', 'admin', $1, 'admin')",
-    )
-    .bind(hash)
-    .execute(&pool)
-    .await
-    .unwrap();
+    // Only the first admin is put in by the owner.
+    seed_admin(&pool).await;
     let admin = Client::login(&restricted, "admin", "clave-admin-1").await;
 
     people(&admin, 3).await;
     let s1 = stage(&admin, "Etapa 1", Grouping::Individual, None).await;
     contest(&admin, s1, "Carrera", ContestKind::RankedScan, &[10, 9]).await;
     let activity = activity_of(&admin, "Carrera").await;
-    admin
-        .post(&format!("/v1/activities/{activity}/start"), &())
-        .await
-        .ok::<ControlResponse>();
+    start(&admin, activity).await;
     let first = tap(code_of(&pool, 1).await);
     let scanned: ScanBatchResponse = admin
         .post(

@@ -76,6 +76,28 @@ export function whenLoggedOut(handler: () => void): void {
 }
 
 /**
+ * Headers every API call sends.
+ * "q8Zr" -> { "x-pm-protocol": "1", authorization: "Bearer q8Zr" }
+ */
+export function baseHeaders(token: string | null): Record<string, string> {
+  const headers: Record<string, string> = { "x-pm-protocol": PROTOCOL_VERSION };
+  if (token) headers.authorization = `Bearer ${token}`;
+  return headers;
+}
+
+/**
+ * Hands a file to the browser to save.
+ * (Blob, "evento.xlsx") -> evento.xlsx saved
+ */
+export function saveBlob(blob: Blob, fileName: string): void {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = fileName;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+}
+
+/**
  * Sends API request.
  * ("GET", "/v1/churches") -> Response (throws ApiError on 4xx/5xx)
  */
@@ -85,9 +107,7 @@ async function request(
   body?: Uint8Array,
   extra: Record<string, string> = {},
 ): Promise<Response> {
-  const headers: Record<string, string> = { "x-pm-protocol": PROTOCOL_VERSION, ...extra };
-  const token = getToken();
-  if (token) headers.authorization = `Bearer ${token}`;
+  const headers = { ...baseHeaders(getToken()), ...extra };
   if (body) headers["content-type"] = CONTENT_TYPE;
 
   let resp: Response;
@@ -132,12 +152,7 @@ export async function get<T>(type: WireType, path: string): Promise<T> {
  * ("/v1/reports/event.xlsx", "evento.xlsx") -> evento.xlsx saved
  */
 export async function download(path: string, fileName: string): Promise<void> {
-  const blob = await (await request("GET", path)).blob();
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(blob);
-  link.download = fileName;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+  saveBlob(await (await request("GET", path)).blob(), fileName);
 }
 
 /**

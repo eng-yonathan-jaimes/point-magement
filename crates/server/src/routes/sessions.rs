@@ -63,14 +63,15 @@ pub async fn revoke(
     .ok_or(ApiError::NotFound)?;
     let owner: i32 = row.get("user_id");
 
-    sqlx::query(
-        "INSERT INTO audit_log (user_id, action, entity, entity_id, detail)
-         VALUES ($1, 'revoke_session', 'user', $2, jsonb_build_object('device', $3::TEXT))",
+    let device: String = row.get("device");
+    super::audit::record(
+        &mut *tx,
+        user.id,
+        "revoke_session",
+        "user",
+        Some(owner.to_string()),
+        Some(serde_json::json!({ "device": device })),
     )
-    .bind(user.id)
-    .bind(owner.to_string())
-    .bind(row.get::<String, _>("device"))
-    .execute(&mut *tx)
     .await?;
     tx.commit().await?;
 

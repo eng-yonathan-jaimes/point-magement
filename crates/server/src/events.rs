@@ -12,6 +12,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::extract::{Request, State};
@@ -57,27 +58,34 @@ impl Topic {
         }
     }
 
-    /// Maps path topics.
-    /// "/v1/scans" -> [Activity, Scores]
+    /// Maps a POST path to what it may have changed. As narrow as each
+    /// route allows: every topic sent makes open screens reload.
+    /// "/v1/participants/17/points" -> [Scores]
     #[must_use]
     pub fn for_path(path: &str) -> &'static [Self] {
         use Topic::{Activity, Churches, Participants, Schedule, Scores, Teams, Users};
         let Some(rest) = path.strip_prefix("/v1/") else {
             return &[];
         };
-        match rest.split('/').next().unwrap_or("") {
-            "activities" => &[Activity, Schedule, Teams, Scores],
-            "scans" => &[Scores],
-            "team-awards" => &[Teams, Scores],
+        let segments: Vec<&str> = rest.split('/').collect();
+        match segments.as_slice() {
+            // A reset also takes back every point the activity gave.
+            ["activities", _, "reset"] => &[Activity, Schedule, Teams, Scores],
+            ["activities", ..] => &[Activity, Schedule],
+            // Points by hand change totals only, as scans do.
+            ["scans", ..] | ["participants", _, "points"] => &[Scores],
+            ["team-awards"] => &[Teams, Scores],
+            // An import also creates the churches it names.
+            ["participants", "import"] => &[Participants, Churches, Schedule, Teams, Scores],
             // Team sizes on the schedule and the team board, names on the
             // leaderboard too.
-            "participants" => &[Participants, Schedule, Teams, Scores],
+            ["participants", ..] => &[Participants, Schedule, Teams, Scores],
             // The participant list shows church names.
-            "churches" => &[Churches, Participants],
+            ["churches", ..] => &[Churches, Participants],
             // Deleting a contest that ran takes its points back.
-            "stages" | "contests" => &[Schedule, Activity, Teams, Scores],
-            "users" => &[Users, Teams],
-            "sessions" => &[Users],
+            ["stages" | "contests", ..] => &[Schedule, Activity, Teams, Scores],
+            ["users", ..] => &[Users, Teams],
+            ["sessions", ..] => &[Users],
             _ => &[],
         }
     }
@@ -91,11 +99,19 @@ const BACKLOG: usize = 256;
 /// closing a quiet stream.
 const KEEP_ALIVE: Duration = Duration::from_secs(20);
 
+/// "scores" goes out at most this often. Twenty phones scanning send several
+/// changes a second; each notice makes every open leaderboard and list
+/// reload, so they are gathered into one, sent at the end of the window so
+/// the last change is never missed.
+const SCORES_EVERY: Duration = Duration::from_secs(1);
+
 /// Fan-out of change notices to every open stream.
 #[derive(Clone, Debug)]
 pub struct Hub {
     tx: broadcast::Sender<Topic>,
     closing: Arc<watch::Sender<bool>>,
+    /// A "scores" notice is already waiting to go out.
+    scores_pending: Arc<AtomicBool>,
 }
 
 impl Default for Hub {
@@ -105,6 +121,7 @@ impl Default for Hub {
         Self {
             tx: broadcast::channel(BACKLOG).0,
             closing: Arc::new(watch::channel(false).0),
+            scores_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -114,9 +131,28 @@ impl Hub {
     /// [Scores] -> every stream gets "scores"
     pub fn publish(&self, topics: &[Topic]) {
         for topic in topics {
-            // An error only means nobody is listening.
-            let _ = self.tx.send(*topic);
+            if *topic == Topic::Scores {
+                self.publish_scores();
+            } else {
+                // An error only means nobody is listening.
+                let _ = self.tx.send(*topic);
+            }
         }
+    }
+
+    /// Gathers "scores" notices into one per [`SCORES_EVERY`].
+    /// 7 scans within a second -> one "scores", a second later
+    fn publish_scores(&self) {
+        if self.scores_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let tx = self.tx.clone();
+        let pending = Arc::clone(&self.scores_pending);
+        tokio::spawn(async move {
+            tokio::time::sleep(SCORES_EVERY).await;
+            pending.store(false, Ordering::Release);
+            let _ = tx.send(Topic::Scores);
+        });
     }
 
     /// Closes all streams.
@@ -187,7 +223,21 @@ mod tests {
             &[Topic::Churches, Topic::Participants]
         );
         assert_eq!(Topic::for_path("/v1/scans"), &[Topic::Scores]);
-        assert!(Topic::for_path("/v1/activities/3/start").contains(&Topic::Activity));
+        assert_eq!(
+            Topic::for_path("/v1/activities/3/start"),
+            &[Topic::Activity, Topic::Schedule],
+            "starting changes no points"
+        );
+        assert!(Topic::for_path("/v1/activities/3/reset").contains(&Topic::Scores));
+        assert_eq!(
+            Topic::for_path("/v1/participants/17/points"),
+            &[Topic::Scores],
+            "points by hand change totals only"
+        );
+        assert!(
+            Topic::for_path("/v1/participants/import").contains(&Topic::Churches),
+            "an import creates churches"
+        );
         assert!(Topic::for_path("/v1/auth/login").is_empty());
         assert!(Topic::for_path("/health").is_empty());
     }

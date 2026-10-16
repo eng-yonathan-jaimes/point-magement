@@ -1,8 +1,7 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { onChange } from "../lib/live";
-  import { get, getList, post } from "../lib/api";
-  import { intOrNull } from "../lib/format";
+  import { liveLoad } from "../lib/live";
+  import { get, getList, post, saveBlob } from "../lib/api";
+  import { intOrNull, errorText } from "../lib/format";
   import Modal from "../lib/Modal.svelte";
   import PointsHistory from "../lib/PointsHistory.svelte";
   import { can } from "../lib/session.svelte";
@@ -42,19 +41,22 @@
    */
   async function load() {
     try {
-      [people, churches] = await Promise.all([
-        getList<Participant>("Participant", "/v1/participants"),
-        getList<Church>("Church", "/v1/churches"),
-      ]);
+      people = await getList<Participant>("Participant", "/v1/participants");
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     }
   }
-  onMount(() => {
-    void load();
-    // Totals are on this list, so scans and team results change it too.
-    return onChange(["participants", "churches", "scores"], load);
-  });
+  async function loadChurches() {
+    try {
+      churches = await getList<Church>("Church", "/v1/churches");
+    } catch (e) {
+      error = errorText(e);
+    }
+  }
+  // Totals are on this list, so scans and team results change it too. A
+  // church change also sends "participants" (server events.rs).
+  liveLoad(["participants", "scores"], load);
+  liveLoad(["churches"], loadChurches);
 
   // -------------------------------------------------------------------- form
 
@@ -116,7 +118,7 @@
       form = null;
       await load();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }
@@ -153,7 +155,7 @@
         await load();
       }
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }
@@ -170,11 +172,7 @@
       ";Juan;Pérez;;Iglesia Central",
     ];
     const blob = new Blob(["﻿" + rows.join("\r\n") + "\r\n"], { type: "text/csv;charset=utf-8" });
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = "plantilla-participantes.csv";
-    link.click();
-    URL.revokeObjectURL(link.href);
+    saveBlob(blob, "plantilla-participantes.csv");
   }
 
   let showHelp = $state(false);
@@ -198,7 +196,7 @@
       const image = await QRCode.toDataURL(t.qr_text, { margin: 1, width: 320 });
       tag = { tag: t, image };
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     }
   }
 </script>

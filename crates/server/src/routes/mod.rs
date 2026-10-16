@@ -8,6 +8,7 @@ mod audit;
 mod auth;
 mod churches;
 mod import;
+mod input;
 mod leaderboard;
 mod participants;
 mod points;
@@ -18,8 +19,6 @@ mod schedule;
 mod sessions;
 mod teams;
 mod users;
-
-pub use activity::load_current;
 
 use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;

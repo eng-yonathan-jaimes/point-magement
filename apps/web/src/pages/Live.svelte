@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import { ApiError, get, newRequestId, post } from "../lib/api";
-  import { awardMessage, clock, controlMessage, kindLabel, ordinal } from "../lib/format";
+  import { get, newRequestId, post } from "../lib/api";
+  import { awardMessage, clock, controlMessage, kindLabel, ordinal, errorText, TAKES_POINTS } from "../lib/format";
   import { onChange } from "../lib/live";
   import { can, isAdmin } from "../lib/session.svelte";
   import {
@@ -19,12 +19,6 @@
     type TeamBoard,
     type TeamCard,
   } from "../lib/types";
-
-  /**
-   * Changes arrive live (lib/live.ts); this slow poll is only a safety net
-   * in case a network in between holds the stream back.
-   */
-  const SAFETY_REFRESH_MS = 30_000;
 
   let schedule = $state<Schedule | null>(null);
   let board = $state<TeamBoard | null>(null);
@@ -81,25 +75,24 @@
    */
   async function refresh() {
     try {
-      schedule = await get<Schedule>("Schedule", "/v1/schedule");
       const path = reviewing ? `/v1/teams/board?activity_id=${reviewing}` : "/v1/teams/board";
-      board = await get<TeamBoard>("TeamBoard", path);
+      [schedule, board] = await Promise.all([
+        get<Schedule>("Schedule", "/v1/schedule"),
+        get<TeamBoard>("TeamBoard", path),
+      ]);
       error = "";
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     }
   }
 
-  let timer: ReturnType<typeof setInterval> | undefined;
   let tick: ReturnType<typeof setInterval> | undefined;
   onMount(() => {
     void refresh();
-    timer = setInterval(() => void refresh(), SAFETY_REFRESH_MS);
     tick = setInterval(() => (now = Date.now()), 30_000);
     return onChange(["schedule", "activity", "teams"], refresh);
   });
   onDestroy(() => {
-    clearInterval(timer);
     clearInterval(tick);
   });
 
@@ -126,7 +119,7 @@
       reviewing = null;
       await refresh();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }
@@ -138,8 +131,7 @@
    */
   async function reset(contest: ContestView) {
     const question =
-      `¿Reiniciar «${contest.name}»? Se quitarán todos los puntos y resultados que dio, ` +
-      "a todos los participantes. Esto no se puede deshacer.\n\n" +
+      `¿Reiniciar «${contest.name}»? ${TAKES_POINTS}\n\n` +
       "Quedará «Pendiente» hasta que la inicie de nuevo.";
     if (!confirm(question)) return;
     busy = true;
@@ -150,7 +142,7 @@
       reviewing = null;
       await refresh();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }
@@ -253,7 +245,7 @@
       draft = null;
       await refresh();
     } catch (e) {
-      error = e instanceof ApiError ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }

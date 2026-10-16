@@ -2,6 +2,7 @@
 //! only.
 
 use axum::extract::{Path, State};
+use pm_core::secret::{check_access_code, check_password};
 use pm_core::wire::{Role, Saved, User, UserInput};
 use sqlx::{Postgres, Row, Transaction};
 
@@ -53,19 +54,12 @@ pub async fn create(
 ) -> ApiResult<Msgpack<Saved>> {
     user.require_admin()?;
     let clean = check(&input)?;
-    let password = input
-        .password
-        .clone()
-        .ok_or_else(|| ApiError::BadRequest("La contraseña es obligatoria".to_owned()))?;
-    pm_core::secret::check_password(&password)?;
-    let password_hash = hash_secret(password).await?;
-    let code_hash = match input.access_code.clone() {
-        Some(code) => {
-            pm_core::secret::check_access_code(&code)?;
-            Some(hash_secret(code).await?)
-        }
-        None => None,
+    let Some(password_hash) = hash_new(input.password.as_deref(), check_password).await? else {
+        return Err(ApiError::BadRequest(
+            "La contraseña es obligatoria".to_owned(),
+        ));
     };
+    let code_hash = hash_new(input.access_code.as_deref(), check_access_code).await?;
 
     let mut tx = state.db.begin().await?;
     let id: i32 = sqlx::query_scalar(
@@ -84,7 +78,15 @@ pub async fn create(
     .await?;
 
     write_grants(&mut tx, id, &input).await?;
-    audit(&mut tx, user.id, "create_user", id).await?;
+    super::audit::record(
+        &mut *tx,
+        user.id,
+        "create_user",
+        "user",
+        Some(id.to_string()),
+        None,
+    )
+    .await?;
     tx.commit().await?;
     Ok(Msgpack(Saved { id }))
 }
@@ -106,20 +108,8 @@ pub async fn update(
         ));
     }
 
-    let password_hash = match input.password.clone() {
-        Some(p) => {
-            pm_core::secret::check_password(&p)?;
-            Some(hash_secret(p).await?)
-        }
-        None => None,
-    };
-    let code_hash = match input.access_code.clone() {
-        Some(c) => {
-            pm_core::secret::check_access_code(&c)?;
-            Some(hash_secret(c).await?)
-        }
-        None => None,
-    };
+    let password_hash = hash_new(input.password.as_deref(), check_password).await?;
+    let code_hash = hash_new(input.access_code.as_deref(), check_access_code).await?;
 
     let mut tx = state.db.begin().await?;
     let done = sqlx::query(
@@ -144,7 +134,15 @@ pub async fn update(
     }
 
     write_grants(&mut tx, id, &input).await?;
-    audit(&mut tx, user.id, "update_user", id).await?;
+    super::audit::record(
+        &mut *tx,
+        user.id,
+        "update_user",
+        "user",
+        Some(id.to_string()),
+        None,
+    )
+    .await?;
     tx.commit().await?;
 
     // A new password or a deactivation logs the person out everywhere,
@@ -153,6 +151,19 @@ pub async fn update(
         auth::revoke_all(&state.db, id).await?;
     }
     Ok(Msgpack(Saved { id }))
+}
+
+/// Checks and hashes a new password or access code, when one was typed.
+/// (Some("1234"), check_access_code) -> Ok(Some("$argon2id$..")), (None, _) -> Ok(None)
+async fn hash_new(
+    secret: Option<&str>,
+    check: fn(&str) -> pm_core::Result<()>,
+) -> ApiResult<Option<String>> {
+    let Some(secret) = secret else {
+        return Ok(None);
+    };
+    check(secret)?;
+    Ok(Some(hash_secret(secret.to_owned()).await?))
 }
 
 struct Clean {
@@ -231,30 +242,8 @@ async fn write_grants(
     .bind(&teams)
     .execute(&mut **tx)
     .await
-    .map_err(|e| match &e {
-        sqlx::Error::Database(db) if db.is_foreign_key_violation() => {
-            ApiError::BadRequest("Alguno de los equipos no existe".to_owned())
-        }
-        _ => e.into(),
-    })?;
-    Ok(())
-}
-
-/// Writes audit entry.
-/// (admin 1, "update", user 3) -> audit_log row
-async fn audit(
-    tx: &mut Transaction<'static, Postgres>,
-    by: i32,
-    action: &str,
-    target: i32,
-) -> ApiResult<()> {
-    sqlx::query(
-        "INSERT INTO audit_log (user_id, action, entity, entity_id) VALUES ($1, $2, 'user', $3)",
-    )
-    .bind(by)
-    .bind(action)
-    .bind(target.to_string())
-    .execute(&mut **tx)
-    .await?;
+    .map_err(ApiError::missing_reference(
+        "Alguno de los equipos no existe",
+    ))?;
     Ok(())
 }

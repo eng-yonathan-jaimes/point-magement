@@ -462,6 +462,17 @@ wire_enum!(
     }
 );
 
+impl From<ContestKind> for ActivityKind {
+    /// Which phone screen a contest needs.
+    /// ContestKind::Team -> ActivityKind::Team; either scan -> Scan
+    fn from(kind: ContestKind) -> Self {
+        match kind {
+            ContestKind::Team => Self::Team,
+            ContestKind::RankedScan | ContestKind::FixedScan => Self::Scan,
+        }
+    }
+}
+
 impl ContestKind {
     /// Names SQL scoring.
     /// ContestKind::Team -> "manual"
@@ -781,6 +792,18 @@ wire_enum!(
         AlreadyCancelled = 1,
     }
 );
+
+impl CancelStatus {
+    /// Parses `cancel_scan`'s status.
+    /// "already_cancelled" -> CancelStatus::AlreadyCancelled
+    pub fn from_sql(text: &str) -> Result<Self> {
+        Ok(match text {
+            "ok" => Self::Ok,
+            "already_cancelled" => Self::AlreadyCancelled,
+            other => return Err(Error::Invalid(format!("unknown cancel status {other:?}"))),
+        })
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelScanResponse {
@@ -1147,7 +1170,8 @@ mod tests {
             "/../../apps/web/src/wire-schema.json"
         );
         let text = std::fs::read_to_string(path).expect("apps/web/src/wire-schema.json");
-        let schema: std::collections::BTreeMap<String, Vec<String>> = serde_json_lite(&text);
+        let schema: std::collections::BTreeMap<String, Vec<String>> =
+            serde_json::from_str(&text).expect("wire-schema.json is valid JSON");
 
         let mut expected = std::collections::BTreeMap::new();
         macro_rules! record {
@@ -1425,28 +1449,5 @@ mod tests {
             on_disk, text,
             "apps/web/src/wire-fixtures.json is stale; run PM_UPDATE_FIXTURES=1 cargo test"
         );
-    }
-
-    /// A tiny reader for the schema file's shape, `{ "Name": ["a", "b"] }`,
-    /// so the core crate does not need a JSON dependency just for a test.
-    fn serde_json_lite(text: &str) -> std::collections::BTreeMap<String, Vec<String>> {
-        let mut out = std::collections::BTreeMap::new();
-        let mut rest = text;
-        while let Some(start) = rest.find('"') {
-            rest = &rest[start + 1..];
-            let end = rest.find('"').expect("closing quote");
-            let key = rest[..end].to_owned();
-            rest = &rest[end + 1..];
-            let open = rest.find('[').expect("array for key");
-            let close = rest.find(']').expect("end of array");
-            let items = rest[open + 1..close]
-                .split(',')
-                .map(|s| s.trim().trim_matches('"').to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-            out.insert(key, items);
-            rest = &rest[close + 1..];
-        }
-        out
     }
 }

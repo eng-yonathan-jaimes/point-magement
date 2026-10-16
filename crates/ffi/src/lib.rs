@@ -628,29 +628,10 @@ impl Scanner {
         ));
     }
 
-    /// Gives server time, from time since boot once a sample exists and from
-    /// the wall clock before.
-    /// (since boot 2000, wall now) -> 7000
-    pub fn corrected_now(&self, phone_clock_ms: i64, wall_clock_ms: i64) -> i64 {
-        self.clock_lock().correct_or(phone_clock_ms, wall_clock_ms)
-    }
-
     /// Counts pending scans.
     /// scanner -> 3
     pub fn pending_count(&self) -> Result<u64, FfiError> {
         Ok(self.outbox().pending_count()?)
-    }
-
-    /// Lists problem scans.
-    /// limit 10 -> [ScanView duplicate, ...]
-    pub fn issues(&self, limit: u32) -> Result<Vec<ScanView>, FfiError> {
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        Ok(self
-            .outbox()
-            .issues(limit)?
-            .iter()
-            .map(ScanView::from)
-            .collect())
     }
 
     /// Applies activity check.
@@ -715,6 +696,13 @@ impl Scanner {
 }
 
 impl Scanner {
+    /// Gives server time, from time since boot once a sample exists and from
+    /// the wall clock before.
+    /// (since boot 2000, wall now) -> 7000
+    fn corrected_now(&self, phone_clock_ms: i64, wall_clock_ms: i64) -> i64 {
+        self.clock_lock().correct_or(phone_clock_ms, wall_clock_ms)
+    }
+
     /// Locks the outbox.
     /// &Scanner -> MutexGuard<Outbox>
     fn outbox(&self) -> MutexGuard<'_, Outbox> {

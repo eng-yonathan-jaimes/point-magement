@@ -32,6 +32,7 @@ use pm_core::wire::{
     Role, RosterResponse, Saved, ScanBatch, ScanBatchResponse, ScanRequest, ScanStatus, Schedule,
     Source, StageInput, UserInput,
 };
+use pm_server::middleware::now_ms;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -167,17 +168,6 @@ impl Api {
             ..self.clone()
         })
     }
-}
-
-/// Milliseconds since 1970.
-fn now_ms() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(i64::MAX)
 }
 
 /// A small, fast random source; the test needs variety, not secrecy.

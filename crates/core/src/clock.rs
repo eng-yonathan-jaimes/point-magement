@@ -106,12 +106,6 @@ impl ClockSync {
     pub fn best(&self) -> Option<ClockOffset> {
         self.best
     }
-
-    /// Forgets all samples.
-    /// Some(offset) -> None
-    pub fn reset(&mut self) {
-        self.best = None;
-    }
 }
 
 #[cfg(test)]

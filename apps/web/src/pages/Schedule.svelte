@@ -1,8 +1,7 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { onChange } from "../lib/live";
+  import { liveLoad } from "../lib/live";
   import { get, post } from "../lib/api";
-  import { groupingLabel, intOrNull, kindLabel, orNull, ordinal, parseLadder, stateLabel, when } from "../lib/format";
+  import { groupingLabel, intOrNull, kindLabel, orNull, ordinal, parseLadder, stateLabel, when, errorText, TAKES_POINTS } from "../lib/format";
   import Modal from "../lib/Modal.svelte";
   import { can, isAdmin } from "../lib/session.svelte";
   import {
@@ -33,13 +32,10 @@
     try {
       schedule = await get<Schedule>("Schedule", "/v1/schedule");
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     }
   }
-  onMount(() => {
-    void load();
-    return onChange(["schedule"], load);
-  });
+  liveLoad(["schedule"], load);
 
   /**
    * Saves stage/contest.
@@ -55,7 +51,7 @@
       contestForm = null;
       await load();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }
@@ -71,9 +67,6 @@
     error = "";
   }
 
-  /** Warning added to every question about something that already gave points. */
-  const TAKES_POINTS =
-    "Se quitarán todos los puntos y resultados que dio, a todos los participantes. Esto no se puede deshacer.";
 
   /**
    * Words contest delete.
@@ -128,7 +121,7 @@
       contestForm = null;
       await load();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }
@@ -136,11 +129,11 @@
 
   // ------------------------------------------------------------------ stages
 
-  let stageForm = $state<(StageInput & { id: number | null; block: string }) | null>(null);
+  let stageForm = $state<(Omit<StageInput, "block_size"> & { id: number | null; block: string }) | null>(null);
 
   /**
    * Opens new stage.
-   * 2 stages exist -> stageForm { sort_order: 3, block_size: 20 }
+   * 2 stages exist -> stageForm { sort_order: 3, block: "20" }
    */
   function newStage() {
     stageForm = {
@@ -148,7 +141,6 @@
       name: "",
       sort_order: (schedule?.stages.length ?? 0) + 1,
       grouping: Grouping.Blocks,
-      block_size: 20,
       block: "20",
     };
   }
@@ -163,7 +155,6 @@
       name: s.name,
       sort_order: s.sort_order,
       grouping: s.grouping,
-      block_size: s.block_size,
       block: String(s.block_size ?? ""),
     };
   }

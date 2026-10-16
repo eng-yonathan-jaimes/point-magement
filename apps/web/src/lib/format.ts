@@ -55,14 +55,17 @@ export const awardMessage: Record<AwardStatus, string> = {
   [AwardStatus.NoPointsForPosition]: "No hay puntos definidos para ese puesto",
 };
 
+/** Every time is shown on the event's own clock, whatever the viewer's. */
+const EVENT_TZ = "America/Bogota";
+
 const time = new Intl.DateTimeFormat("es-CO", {
-  timeZone: "America/Bogota",
+  timeZone: EVENT_TZ,
   hour: "numeric",
   minute: "2-digit",
 });
 
 const dateTime = new Intl.DateTimeFormat("es-CO", {
-  timeZone: "America/Bogota",
+  timeZone: EVENT_TZ,
   weekday: "short",
   day: "numeric",
   month: "short",
@@ -164,3 +167,16 @@ export const entrySourceLabel: Record<EntrySource, string> = {
   [EntrySource.Manual]: "A mano",
   [EntrySource.System]: "Reclasificación automática",
 };
+
+/**
+ * The text to show for a failed action. Errors from the API already carry
+ * Spanish text fit for staff.
+ * ApiError("Sin conexión con el servidor") -> "Sin conexión con el servidor"
+ */
+export function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** Added to every question about undoing something that already gave points. */
+export const TAKES_POINTS =
+  "Se quitarán todos los puntos y resultados que dio, a todos los participantes. Esto no se puede deshacer.";

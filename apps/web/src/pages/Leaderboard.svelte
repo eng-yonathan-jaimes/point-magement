@@ -3,21 +3,18 @@
   // (decision 12). Refreshes the moment points change (lib/live.ts), and the
   // server answers "not modified" with no body when nothing changed, so
   // leaving it open on a phone costs almost no data.
-  import { onDestroy, onMount } from "svelte";
   import { getIfChanged } from "../lib/api";
-  import { onChange } from "../lib/live";
+  import { liveLoad } from "../lib/live";
   import { router } from "../lib/router.svelte";
   import { session } from "../lib/session.svelte";
   import type { Leaderboard } from "../lib/types";
 
-  /** A safety net only; changes arrive live. */
-  const SAFETY_REFRESH_MS = 30_000;
-
   let board = $state<Leaderboard | null>(null);
   let etag: string | null = null;
   let search = $state("");
-  let appliedSearch = "";
   let offline = $state(false);
+  /** Numbers each request; only the newest one's answer is shown. */
+  let latest = 0;
 
   /**
    * Refreshes the leaderboard.
@@ -25,26 +22,28 @@
    */
   async function refresh() {
     const q = search.trim();
-    if (q !== appliedSearch) etag = null;
+    const mine = ++latest;
     try {
       const path = `/v1/leaderboard?limit=200${q ? `&search=${encodeURIComponent(q)}` : ""}`;
       const res = await getIfChanged<Leaderboard>("Leaderboard", path, etag);
+      // An older search answering late must not replace a newer one.
+      if (mine !== latest) return;
       if (res.value) board = res.value;
       etag = res.etag;
-      appliedSearch = q;
       offline = false;
     } catch {
-      offline = true;
+      if (mine === latest) offline = true;
     }
   }
 
-  let timer: ReturnType<typeof setInterval> | undefined;
-  onMount(() => {
-    void refresh();
-    timer = setInterval(() => void refresh(), SAFETY_REFRESH_MS);
-    return onChange(["scores"], refresh);
-  });
-  onDestroy(() => clearInterval(timer));
+  liveLoad(["scores"], refresh);
+
+  /** Waits for a pause in typing, so each key is not its own request. */
+  let typing: ReturnType<typeof setTimeout> | undefined;
+  function searchSoon() {
+    clearTimeout(typing);
+    typing = setTimeout(() => void refresh(), 250);
+  }
 </script>
 
 <main class="board">
@@ -58,7 +57,7 @@
     class="search"
     placeholder="Buscar por número o nombre"
     bind:value={search}
-    oninput={() => void refresh()}
+    oninput={searchSoon}
   />
   {#if offline}<p class="muted small">Sin conexión; mostrando los últimos datos.</p>{/if}
 

@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { errorText } from "../lib/format";
   import PasswordInput from "../lib/PasswordInput.svelte";
   import { login } from "../lib/session.svelte";
+  import { routes } from "../lib/router.svelte";
 
   let username = $state("");
   let password = $state("");
@@ -18,7 +20,7 @@
     try {
       await login(username.trim(), password);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }
@@ -40,6 +42,6 @@
     <button type="submit" class="primary" disabled={busy}>
       {busy ? "Entrando…" : "Entrar"}
     </button>
-    <a class="muted small" href="#/tablero">Ver la tabla de posiciones</a>
+    <a class="muted small" href={`#${routes.leaderboard}`}>Ver la tabla de posiciones</a>
   </form>
 </main>

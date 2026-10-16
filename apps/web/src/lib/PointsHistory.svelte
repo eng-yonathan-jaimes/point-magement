@@ -3,10 +3,9 @@
   // did it and why, adding or removing points by hand with a reason
   // (decision 4), and cancelling a scan recorded by mistake (decision 20).
   // Reloads live while open, so a scan on a phone shows up at once.
-  import { onMount } from "svelte";
   import { get, newRequestId, post } from "./api";
-  import { entrySourceLabel, when } from "./format";
-  import { onChange } from "./live";
+  import { entrySourceLabel, when, errorText } from "./format";
+  import { liveLoad } from "./live";
   import { can } from "./session.svelte";
   import {
     CancelStatus,
@@ -35,13 +34,10 @@
     try {
       history = await get<PointHistory>("PointHistory", `/v1/participants/${person.id}/history`);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     }
   }
-  onMount(() => {
-    void load();
-    return onChange(["scores", "participants"], load);
-  });
+  liveLoad(["scores", "participants"], load);
 
   // ------------------------------------------------------------ by hand
 
@@ -87,7 +83,7 @@
       }
       await load();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }
@@ -124,7 +120,7 @@
       cancelReason = "";
       await load();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }
