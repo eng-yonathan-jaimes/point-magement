@@ -41,10 +41,13 @@ val Warn = Color(0xFFD1893A)
 val Bad = Color(0xFFD4574E)
 val Muted = Color(0xFF9AA3B2)
 
+/** The background, and text on anything filled with [Accent]. */
+val Ink = Color(0xFF12141A)
+
 private val Scheme = darkColorScheme(
     primary = Accent,
-    onPrimary = Color(0xFF12141A),
-    background = Color(0xFF12141A),
+    onPrimary = Ink,
+    background = Ink,
     surface = Color(0xFF1B1F28),
     surfaceVariant = Color(0xFF232833),
     onSurface = Color(0xFFE8EAF0),
@@ -176,11 +179,10 @@ private fun UnlockScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
     ) {
         Text(name, style = MaterialTheme.typography.headlineSmall)
-        Text("Escriba su código de acceso", color = MaterialTheme.colorScheme.onSurface)
         OutlinedTextField(
             value = code,
             onValueChange = { input -> code = input.filter(Char::isDigit).take(8) },
-            label = { Text("Código") },
+            label = { Text("Código de acceso") },
             singleLine = true,
             visualTransformation = if (shown) VisualTransformation.None else PasswordVisualTransformation(),
             trailingIcon = { ShowToggle(shown) { shown = !shown } },
@@ -197,9 +199,9 @@ private fun UnlockScreen(
         ) { Text("Desbloquear") }
         if (biometric) {
             OutlinedButton(onClick = onBiometric, modifier = Modifier.fillMaxWidth()) {
-                Text("Usar huella o rostro")
+                Text("Huella o rostro")
             }
         }
-        TextButton(onClick = onLogout) { Text("Entrar con otro usuario") }
+        TextButton(onClick = onLogout) { Text("Otro usuario") }
     }
 }

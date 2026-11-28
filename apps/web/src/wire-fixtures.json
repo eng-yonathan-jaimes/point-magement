@@ -217,7 +217,7 @@
     }
   },
   {
-    "hex": "9223929bcf000001a1ee57bd90fb0a2303c0c0a94164612041646d696eb453652073616c69c3b3206465206c612066696c61c0c29bcf000001a1ee565e0028c02802b2436172726572612064652072656c65766f7302ab4c7569732050c3a972657ac0c41009090909090909090909090909090909c2",
+    "hex": "9323929ccd0390cf000001a1ee57bd90fb0a2303c0c0a94164612041646d696eb453652073616c69c3b3206465206c612066696c61c0c29c25cf000001a1ee565e0028c02802b2436172726572612064652072656c65766f7302ab4c7569732050c3a972657ac0c41009090909090909090909090909090909c204",
     "type": "PointHistory",
     "value": {
       "entries": [
@@ -228,6 +228,7 @@
           "cancel_scan": null,
           "cancelled": false,
           "delta": -5,
+          "id": 912,
           "position": null,
           "reason": "Se salió de la fila",
           "requested": 10,
@@ -258,6 +259,7 @@
           ],
           "cancelled": false,
           "delta": 40,
+          "id": 37,
           "position": 2,
           "reason": null,
           "requested": null,
@@ -265,6 +267,7 @@
           "total_after": 40
         }
       ],
+      "revision": 4,
       "total": 35
     }
   }

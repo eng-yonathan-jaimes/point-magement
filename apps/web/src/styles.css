@@ -98,6 +98,10 @@ button:disabled { opacity: 0.5; cursor: default; }
 button.primary { background: var(--accent); color: #12141a; border-color: var(--accent); font-weight: 600; }
 button.danger { background: var(--error); border-color: var(--error); color: white; font-weight: 600; }
 button.ghost { background: transparent; }
+/* A square button holding only an svg icon; give it a title and aria-label. */
+button.icon { padding: 6px; line-height: 0; border-color: transparent; }
+button.icon svg { width: 18px; height: 18px; }
+button.icon.del:hover { color: var(--error); border-color: var(--error); }
 
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { padding: 4px 10px; border-radius: 999px; font-size: 13px; }
@@ -114,6 +118,10 @@ th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); v
 th { color: var(--muted); font-weight: 500; font-size: 13px; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 tr.inactive td { color: var(--muted); }
+/* A row that opens its record when clicked (or Enter/Space when focused). */
+tr.clickable { cursor: pointer; }
+tr.clickable:hover td { background: #222834; }
+tr.clickable:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* ------------------------------------------------------------- text */
 
@@ -162,6 +170,9 @@ tr.inactive td { color: var(--muted); }
   body { background: white; color: black; }
   /* With a QR code open, print only it; otherwise print the page itself. */
   .topbar, .no-print, .page > section:has(> .overlay) > :not(.overlay) { display: none !important; }
+  /* With a printable list open, print only the list. */
+  .page > section:has(> .print-doc) > :not(.print-doc) { display: none !important; }
+  .page:has(.print-doc) { padding: 0; max-width: none; }
   .overlay { position: static; background: none; }
   .printable { border: none; background: white; color: black; }
 }

@@ -5,6 +5,8 @@
 **/dist
 **/.vite
 apps/android
+# Participants' personal data (ID cards, sign-up sheets): never in an image.
+idcard
 .git
 **/.env
 **/.env.*

@@ -2,7 +2,8 @@
 
 Response to `docs/coding_agent_prompt.md`, reviewed against `docs/schema.sql`
 and `docs/er_diagram.mermaid`. Updated 2026-09-23 with the answers to every
-requirements question. No implementation code yet.
+requirements question. Each phase in section 5 records its status as it is
+built.
 
 ---
 
@@ -20,6 +21,8 @@ loyalty ledger. Three of its core decisions contradict the brief:
 **What stays:** the Rust toolchain, the workspace layout, the axum server
 skeleton, the Tauri and Android shell plumbing, CI, and the ULID crate. A ULID
 is 128 bits and converts losslessly to the `UUID` that `client_scan_id` expects.
+(The ULID crate went later, on 2026-10-15: a scan id is now 16 random bytes,
+since nothing needs ids in time order.)
 
 **What gets replaced:** the domain in `crates/core`, the pull side of the sync
 engine, the browser wasm and OPFS layer, `migrations/0001_initial.sql`, and
@@ -80,7 +83,7 @@ Nothing.
 | Shared Rust core | Thin: request and response types, the chip payload codec, outbox rules. Reached from Android through UniFFI. | Worth keeping only for what the phone and server both need. It holds no point rules. |
 | Admin frontend | Vite, TypeScript, one component framework (React or Svelte), Spanish text in a translation file | One codebase for browser and desktop. Mostly forms and tables. |
 | Desktop | Tauri 2 wrapping the admin frontend | The desktop app is the same screens with an installer and a window. No local database is needed. |
-| Live leaderboard | Polling every few seconds in the MVP, server-sent events later | Simple, and plenty for a leaderboard. |
+| Live updates | Server-sent change notices for every screen, built in Phase 1; the plan was polling first | Each screen reloads what changed the moment it changes, with no polling. |
 | Hosting | One VPS with Docker Compose: Caddy for automatic HTTPS, the API, Postgres | Few moving parts during a live event. Hourly `pg_dump` plus WAL archiving to off-box storage. |
 
 The browser wasm and OPFS layer from the scaffold is dropped. Nothing in the
@@ -108,8 +111,8 @@ Scanning never waits on the network. Recording comes first.
 
 1. The chip or QR is read. The phone decodes the participant code and stamps
    the **tap time**.
-2. The phone writes the scan to its outbox and fsyncs: a ULID-as-UUID
-   `client_scan_id`, the code, the source and the tap time.
+2. The phone writes the scan to its outbox and fsyncs: a random 16-byte
+   `client_scan_id`, stored as a UUID, the code, the source and the tap time.
 3. The screen immediately shows the participant's name from the roster cache,
    marked "Enviando…". The reader is already armed for the next tap.
 4. The phone sends the scan. The API takes the user id from the session, never
@@ -214,7 +217,8 @@ Measures, most important first:
    compressed. After that the phone only receives changes, such as a
    participant added at the registration desk.
 7. **Backlogs go in batches.** If scans piled up while the signal was gone, the
-   phone sends them several per request, oldest first.
+   phone sends them several per request, oldest first. The server records a
+   batch in one database statement and one commit.
 8. **Compression only for large answers.** The leaderboard, roster and admin
    lists are compressed with Brotli. Tiny scan answers are not, because
    compression would make them larger.
@@ -492,7 +496,8 @@ participants, churches).
   churches, users with team assignments, and the public leaderboard. Its
   MessagePack codec is checked byte for byte against Rust.
 - Android: login, offline unlock, NFC reader mode, QR, the scan screen,
-  team results, writing chips. Compiles to an APK; untested on a device.
+  team results, writing chips. Compiles to an APK, which has run on a real
+  phone since 2026-10-14.
 - One design fix found by the tests: the phone's name-list sync reaches
   back one minute, so an edit that commits late is never missed.
 
@@ -556,6 +561,13 @@ development PC (section 6, "Load"); the deployment kit in `deploy/` with
 HTTPS, hourly backups and least privilege (migration 0007); signed release
 builds of the phone app, refused without an HTTPS server; the printable
 checklist `docs/lista_dia_del_evento.md`.
+
+**Cleanup, 2026-10-15:** a scan backlog is recorded in one database
+statement and an import in a handful; a participant's points history
+reloads only its new rows, which changed the wire format (protocol 2: every
+phone needs the new build); the phone app stops what only its screen needs
+while it is off screen, reads answers off the main thread, and shows times
+on Bogotá's clock whatever zone the phone is set to.
 
 **Left, in order:** rent the VPS and domain and follow `deploy/README.md`;
 run the load test there before the real data goes in; build the release app

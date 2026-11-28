@@ -5,7 +5,7 @@ import type { ErrorBody } from "./types";
 import { decode, decodeList, encode, type WireType } from "./wire";
 
 /** Bump together with PROTOCOL_VERSION in crates/core/src/wire.rs. */
-export const PROTOCOL_VERSION = "1";
+export const PROTOCOL_VERSION = "2";
 const CONTENT_TYPE = "application/msgpack";
 
 /**
@@ -77,7 +77,7 @@ export function whenLoggedOut(handler: () => void): void {
 
 /**
  * Headers every API call sends.
- * "q8Zr" -> { "x-pm-protocol": "1", authorization: "Bearer q8Zr" }
+ * "q8Zr" -> { "x-pm-protocol": "2", authorization: "Bearer q8Zr" }
  */
 export function baseHeaders(token: string | null): Record<string, string> {
   const headers: Record<string, string> = { "x-pm-protocol": PROTOCOL_VERSION };

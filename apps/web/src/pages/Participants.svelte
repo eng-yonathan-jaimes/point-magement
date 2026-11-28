@@ -4,12 +4,13 @@
   import { intOrNull, errorText } from "../lib/format";
   import Modal from "../lib/Modal.svelte";
   import PointsHistory from "../lib/PointsHistory.svelte";
-  import { can } from "../lib/session.svelte";
+  import { can, isAdmin } from "../lib/session.svelte";
   import {
     Permission,
     type Church,
     type ImportResponse,
     type Participant,
+    type ParticipantDeleted,
     type ParticipantInput,
     type Saved,
     type TagResponse,
@@ -124,13 +125,46 @@
     }
   }
 
+  // ------------------------------------------------------------------ delete
+
+  /**
+   * Deletes a participant with no points; the last number takes their place.
+   * #5 Ana -> "#143 Daniela Chaparro ahora es #5: reimprima su carnet."
+   */
+  async function remove(p: Participant) {
+    const last = people.reduce((max, q) => (q.number > max.number ? q : max), p);
+    const moves =
+      last.id !== p.id
+        ? `
+
+#${last.number} ${last.first_name} ${last.last_name} pasará a ser #${p.number}: ` +
+          "su chip y su QR siguen sirviendo, pero hay que reimprimir su carnet y puede cambiar de equipo."
+        : "";
+    if (!confirm(`¿Eliminar a #${p.number} ${p.first_name} ${p.last_name}? No se puede deshacer.${moves}`)) return;
+    busy = true;
+    error = "";
+    message = "";
+    try {
+      const r = await post<ParticipantDeleted>(`/v1/participants/${p.id}/delete`, null, null, "ParticipantDeleted");
+      message =
+        r.moved_name && r.moved_from !== null
+          ? `Eliminado. #${r.moved_from} ${r.moved_name} ahora es #${r.number}: reimprima su carnet.`
+          : `Eliminado. El #${r.number} era el último número.`;
+      await load();
+    } catch (e) {
+      error = errorText(e);
+    } finally {
+      busy = false;
+    }
+  }
+
   // ------------------------------------------------------------------ import
 
   let importErrors = $state<string[]>([]);
 
   /**
    * Imports chosen file.
-   * list.xlsx -> "Se importaron 120 participantes"
+   * list.xlsx -> "120 importados"
    */
   async function importFile(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
@@ -149,9 +183,9 @@
       );
       if (resp.errors.length > 0) {
         importErrors = resp.errors;
-        error = "No se importó nada. Corrija estas filas y vuelva a intentarlo:";
+        error = "No se importó nada. Corrija:";
       } else {
-        message = `Se importaron ${resp.imported} participantes`;
+        message = `${resp.imported} importados`;
         await load();
       }
     } catch (e) {
@@ -206,44 +240,23 @@
     <h1>Participantes</h1>
     {#if canEdit}
       <span class="row">
-        <button class="ghost" onclick={() => (showHelp = !showHelp)}>¿Cómo importar?</button>
+        <button class="ghost" onclick={() => (showHelp = !showHelp)}>Ayuda</button>
         <label class="button">
-          Importar CSV o Excel
+          Importar
           <input type="file" accept=".csv,.xlsx" hidden onchange={importFile} disabled={busy} />
         </label>
-        <button class="primary" onclick={newPerson}>Nuevo participante</button>
+        <button class="primary" onclick={newPerson}>Nuevo</button>
       </span>
     {/if}
   </div>
 
   {#if showHelp}
     <div class="panel stack">
-      <h2>Cómo importar participantes</h2>
-      <p>
-        Use un archivo de Excel (.xlsx, se lee la primera hoja) o CSV. La primera fila lleva los títulos de las
-        columnas, en cualquier orden; las tildes y mayúsculas no importan.
-      </p>
-      <table>
-        <thead><tr><th>Columna</th><th></th><th>Qué va</th></tr></thead>
-        <tbody>
-          <tr><td><strong>nombre</strong></td><td>obligatoria</td><td>Nombre o nombres</td></tr>
-          <tr><td><strong>apellido</strong></td><td>obligatoria</td><td>Apellido o apellidos</td></tr>
-          <tr>
-            <td><strong>número</strong></td><td>opcional</td>
-            <td>El número de la camiseta. Si queda vacío se asigna el siguiente libre.</td>
-          </tr>
-          <tr><td><strong>edad</strong></td><td>opcional</td><td>Solo el número</td></tr>
-          <tr>
-            <td><strong>iglesia</strong></td><td>opcional</td>
-            <td>Nombre de la iglesia. Si no existe, se crea.</td>
-          </tr>
-        </tbody>
-      </table>
-      <p class="muted">
-        Se importa todo o nada: si alguna fila tiene un error, no se guarda ninguna y se indica qué filas corregir.
-        Un número que ya existe se rechaza. Hasta 5000 filas.
-      </p>
-      <span class="row"><button onclick={downloadTemplate}>Descargar plantilla</button></span>
+      <h2>Importar</h2>
+      <p>Excel (.xlsx) o CSV. Primera fila: <strong>nombre</strong>, <strong>apellido</strong> y, si quiere,
+        <strong>número</strong>, <strong>edad</strong>, <strong>iglesia</strong>.</p>
+      <p class="muted">Todo o nada: si una fila falla, no se guarda ninguna. Máx. 5000 filas.</p>
+      <span class="row"><button onclick={downloadTemplate}>Plantilla</button></span>
     </div>
   {/if}
 
@@ -263,7 +276,7 @@
       <div class="grid">
         <label>
           Número
-          <input type="number" min="1" bind:value={form.number} placeholder="Siguiente disponible" />
+          <input type="number" min="1" bind:value={form.number} placeholder="Auto" />
         </label>
         <label>Nombre <input bind:value={form.first_name} required /></label>
         <label>Apellido <input bind:value={form.last_name} required /></label>
@@ -286,7 +299,7 @@
 
   <div class="panel">
     <div class="row spread">
-      <input class="search" placeholder="Buscar por número o nombre" bind:value={search} />
+      <input class="search" placeholder="Buscar" bind:value={search} />
       <span class="muted">{shown.length} de {people.length}</span>
     </div>
     <div class="scroll">
@@ -307,6 +320,9 @@
                 {#if canEdit}
                   <button class="ghost" onclick={() => edit(p)}>Editar</button>
                   <button class="ghost" onclick={() => showQr(p)}>QR</button>
+                {/if}
+                {#if isAdmin() && p.total === 0}
+                  <button class="ghost" onclick={() => remove(p)} disabled={busy}>Eliminar</button>
                 {/if}
               </td>
             </tr>

@@ -5,7 +5,7 @@
   // Reloads live while open, so a scan on a phone shows up at once.
   import { get, newRequestId, post } from "./api";
   import { entrySourceLabel, when, errorText } from "./format";
-  import { liveLoad } from "./live";
+  import { liveLoad, type Changed } from "./live";
   import { can } from "./session.svelte";
   import {
     CancelStatus,
@@ -27,17 +27,37 @@
   const canChange = $derived(can(Permission.ManualPoints));
 
   /**
-   * Loads the ledger.
-   * participant 17 -> history { total: 35, entries: [..] }
+   * What loads the history in full: anything after a reconnection, and the
+   * activity and staff names its rows show.
    */
-  async function load() {
-    try {
-      history = await get<PointHistory>("PointHistory", `/v1/participants/${person.id}/history`);
-    } catch (e) {
-      error = errorText(e);
-    }
+  const RELOAD_ALL = ["all", "schedule", "users"];
+  /** Each load builds on the one before, so they run one at a time. */
+  let loading: Promise<void> = Promise.resolve();
+
+  /**
+   * Loads the ledger: in full the first time and after renames, otherwise
+   * only the rows written since the newest one shown. Every change of
+   * points anywhere lands here, so that is usually none. When rows already
+   * shown have changed, such as a cancelled scan, the server sends them all.
+   * (full) -> history = { total: 35, entries: [..] }; () -> new rows on top
+   */
+  function load(full: boolean): Promise<void> {
+    loading = loading.then(async () => {
+      const held = full ? null : history;
+      const since = held ? `?after=${held.entries[0]?.id ?? 0}&revision=${held.revision}` : "";
+      try {
+        const page = await get<PointHistory>("PointHistory", `/v1/participants/${person.id}/history${since}`);
+        history =
+          held && page.revision === held.revision ? { ...page, entries: [...page.entries, ...held.entries] } : page;
+      } catch (e) {
+        error = errorText(e);
+      }
+    });
+    return loading;
   }
-  liveLoad(["scores", "participants"], load);
+  liveLoad(["scores", "participants", "schedule", "users"], (changed?: Changed) =>
+    load(!changed || RELOAD_ALL.some((t) => changed.has(t))),
+  );
 
   // ------------------------------------------------------------ by hand
 
@@ -50,13 +70,13 @@
 
   /**
    * Sends the change by hand.
-   * (remove, 8, "Se salió") with 5 points -> "Tenía 5 puntos; se quitaron 5 y quedó en 0."
+   * (remove, 8, "Se salió") with 5 points -> "Solo tenía 5 · total 0"
    */
   async function adjust(event: SubmitEvent) {
     event.preventDefault();
     const n = Number(amount);
     if (!Number.isInteger(n) || n <= 0) {
-      error = "Escriba una cantidad entera de puntos, mayor que cero";
+      error = "Puntos: entero mayor que 0";
       return;
     }
     busy = true;
@@ -73,15 +93,15 @@
       amount = "";
       reason = "";
       if (mode === "add") {
-        message = `Se sumaron ${r.applied} puntos. Ahora tiene ${r.new_total}.`;
+        message = `+${r.applied} · total ${r.new_total}`;
       } else if (r.applied === 0) {
-        message = "Ya tenía 0 puntos; no se quitó nada.";
+        message = "Ya tenía 0";
       } else if (r.applied < r.requested) {
-        message = `Tenía ${r.applied} puntos; se quitaron ${r.applied} y quedó en ${r.new_total}.`;
+        message = `Solo tenía ${r.applied} · total ${r.new_total}`;
       } else {
-        message = `Se quitaron ${r.applied} puntos. Ahora tiene ${r.new_total}.`;
+        message = `−${r.applied} · total ${r.new_total}`;
       }
-      await load();
+      await load(false);
     } catch (e) {
       error = errorText(e);
     } finally {
@@ -97,7 +117,7 @@
 
   /**
    * Cancels the chosen scan.
-   * (scan of 10 points, "Camiseta equivocada") -> "Registro anulado: se quitaron 10 puntos."
+   * (scan of 10 points, "Camiseta equivocada") -> "Anulado: −10 · total 25"
    */
   async function cancelScan(event: SubmitEvent) {
     event.preventDefault();
@@ -114,11 +134,11 @@
       );
       message =
         r.status === CancelStatus.AlreadyCancelled
-          ? "Ese registro ya estaba anulado."
-          : `Registro anulado: se quitaron ${r.removed} puntos. Ahora tiene ${r.new_total}.`;
+          ? "Ya estaba anulado"
+          : `Anulado: −${r.removed} · total ${r.new_total}`;
       cancelling = null;
       cancelReason = "";
-      await load();
+      await load(false);
     } catch (e) {
       error = errorText(e);
     } finally {
@@ -129,10 +149,7 @@
 
 <div class="panel stack history">
   <div class="row spread">
-    <div>
-      <h2>#{person.number} {person.first_name} {person.last_name}</h2>
-      <p class="muted small">Historial de puntos</p>
-    </div>
+    <h2>#{person.number} {person.first_name} {person.last_name}</h2>
     <div class="row">
       <p class="total">{history?.total ?? person.total} <span class="muted small">puntos</span></p>
       <button class="ghost" onclick={onclose}>Cerrar</button>
@@ -149,7 +166,7 @@
         <button type="button" class:danger={mode === "remove"} onclick={() => (mode = "remove")}>Restar</button>
       </div>
       <input class="narrow" type="number" min="1" placeholder="Puntos" aria-label="Puntos" bind:value={amount} required />
-      <input class="reason" placeholder="Motivo (obligatorio)" aria-label="Motivo" maxlength="200" bind:value={reason} required />
+      <input class="reason" placeholder="Motivo" aria-label="Motivo" maxlength="200" bind:value={reason} required />
       <button class="primary" type="submit" disabled={busy}>Guardar</button>
     </form>
   {/if}
@@ -157,13 +174,12 @@
   {#if cancelling}
     <form class="cancel" onsubmit={cancelScan}>
       <p>
-        Anular el registro de <strong>{cancelling.activity ?? "la actividad"}</strong>: se quitarán
-        <strong>{cancelling.delta} puntos</strong>. Los puestos de los demás no cambian, y no se podrá volver a
-        registrar en esa actividad.
+        Anular <strong>{cancelling.activity ?? "el registro"}</strong> (−{cancelling.delta} pts). No podrá registrarse
+        de nuevo en esa actividad.
       </p>
       <div class="row">
-        <input class="reason" placeholder="Motivo, por ejemplo: camiseta equivocada" maxlength="200" bind:value={cancelReason} required />
-        <button class="danger" type="submit" disabled={busy}>Anular registro</button>
+        <input class="reason" placeholder="Motivo" maxlength="200" bind:value={cancelReason} required />
+        <button class="danger" type="submit" disabled={busy}>Anular</button>
         <button class="ghost" type="button" onclick={() => (cancelling = null)}>Volver</button>
       </div>
     </form>
@@ -175,11 +191,11 @@
         <tr><th>Cuándo</th><th>Qué</th><th class="num">Puntos</th><th class="num">Total</th><th>Quién y por qué</th><th></th></tr>
       </thead>
       <tbody>
-        {#each history?.entries ?? [] as e, i (i)}
+        {#each history?.entries ?? [] as e (e.id)}
           <tr class:cancelled={e.cancelled}>
             <td class="small">{when(e.at_ms)}</td>
             <td>
-              {e.activity ?? "Ajuste fuera de actividad"}
+              {e.activity ?? "Ajuste"}
               <div class="muted small">
                 {entrySourceLabel[e.source]}{#if e.position} · {e.position}.º puesto{/if}{#if e.cancelled} · anulado{/if}
               </div>
@@ -202,7 +218,7 @@
         {/each}
       </tbody>
     </table>
-    {#if history && history.entries.length === 0}<p class="muted">Todavía no tiene puntos.</p>{/if}
+    {#if history && history.entries.length === 0}<p class="muted">Sin puntos.</p>{/if}
   </div>
 </div>
 

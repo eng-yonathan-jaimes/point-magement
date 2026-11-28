@@ -5,7 +5,6 @@
   import { onChange } from "../lib/live";
   import { can, isAdmin } from "../lib/session.svelte";
   import {
-    ActivityKind,
     AwardStatus,
     ContestKind,
     ControlStatus,
@@ -103,8 +102,8 @@
   async function control(contest: ContestView, action: "start" | "end") {
     const question =
       action === "start"
-        ? `¿Iniciar ahora "${contest.name}"?`
-        : `¿Terminar ahora "${contest.name}"? Los escaneos posteriores no contarán.`;
+        ? `¿Iniciar «${contest.name}»?`
+        : `¿Terminar «${contest.name}»?`;
     if (!confirm(question)) return;
     busy = true;
     try {
@@ -130,14 +129,11 @@
    * Relay (ended) -> Relay pending, points removed
    */
   async function reset(contest: ContestView) {
-    const question =
-      `¿Reiniciar «${contest.name}»? ${TAKES_POINTS}\n\n` +
-      "Quedará «Pendiente» hasta que la inicie de nuevo.";
-    if (!confirm(question)) return;
+    if (!confirm(`¿Reiniciar «${contest.name}»? ${TAKES_POINTS}`)) return;
     busy = true;
     try {
       await post<Saved>(`/v1/activities/${contest.activity_id}/reset`, null, null, "Saved");
-      message = `«${contest.name}» quedó sin iniciar`;
+      message = "Reiniciado";
       error = "";
       reviewing = null;
       await refresh();
@@ -263,9 +259,7 @@
       {#if running}
         <p class="title">{running.contest.name}</p>
         <p class="muted">{running.stage} · {kindLabel[running.contest.kind]}</p>
-        <p class="muted small">
-          Empezó a las {clock(running.contest.started_at_ms)} · {elapsed(running.contest.started_at_ms)}
-        </p>
+        <p class="muted small">Empezó {elapsed(running.contest.started_at_ms)}</p>
         {#if canControl}
           <button class="danger" disabled={busy} onclick={() => control(running.contest, "end")}>
             Terminar ahora
@@ -273,7 +267,6 @@
         {/if}
       {:else}
         <p class="title muted">Nada en curso</p>
-        <p class="muted small">Los teléfonos esperan hasta que inicie una actividad.</p>
       {/if}
     </div>
 
@@ -283,11 +276,11 @@
         <p class="title">{next.contest.name}</p>
         <p class="muted">{next.stage} · {kindLabel[next.contest.kind]}</p>
         {#if next.contest.planned_start_ms}
-          <p class="muted small">Prevista para las {clock(next.contest.planned_start_ms)}</p>
+          <p class="muted small">A las {clock(next.contest.planned_start_ms)}</p>
         {/if}
         {#if canControl}
           {#if running}
-            <p class="muted small">Termine primero la actividad en curso.</p>
+            <p class="muted small">Termine primero la actual.</p>
           {:else}
             <button class="primary" disabled={busy} onclick={() => control(next.contest, "start")}>
               Iniciar ahora
@@ -296,7 +289,6 @@
         {/if}
       {:else}
         <p class="title muted">{ordered.length ? "No quedan actividades" : "Sin actividades"}</p>
-        {#if !ordered.length}<p class="muted small">Créelas en «Programa».</p>{/if}
       {/if}
     </div>
   </div>
@@ -306,30 +298,24 @@
       <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax={ordered.length} aria-valuenow={done}>
         <span style:width="{(done / ordered.length) * 100}%"></span>
       </div>
-      <span class="muted small">{done} de {ordered.length} actividades terminadas</span>
+      <span class="muted small">{done}/{ordered.length} terminadas</span>
     </div>
   {/if}
 
   {#if board?.activity}
     <div class="panel">
       <div class="row spread">
-        <div>
-          <h2>Resultados por equipo · {board.activity.name}</h2>
-          <p class="muted small">
-            Elija el puesto en que quedó cada equipo. Cada integrante recibe los puntos de ese puesto.
-          </p>
-        </div>
+        <h2>Resultados · {board.activity.name}</h2>
         {#if reviewing}
-          <button class="ghost" onclick={stopReview}>Cerrar corrección</button>
+          <button class="ghost" onclick={stopReview}>Cerrar</button>
         {/if}
       </div>
 
       {#if board.teams.length === 0}
-        <p class="muted">No tiene equipos asignados en esta etapa.</p>
+        <p class="muted">Sin equipos asignados.</p>
       {:else}
         <!-- The points table once, which also shows who already holds each place. -->
         <div class="legend">
-          <span class="muted small">Puntos por puesto</span>
           {#each board.ladder as step (step.position)}
             {@const holder = holders.get(step.position)}
             <span class="step" class:filled={holder}>
@@ -337,7 +323,7 @@
               {step.points} pts{#if holder}<span class="holder"> · {holder.join(", ")}</span>{/if}
             </span>
           {/each}
-          <span class="muted small count">{awarded} de {board.teams.length} equipos con resultado</span>
+          <span class="muted small count">{awarded}/{board.teams.length} con resultado</span>
         </div>
 
         <ul class="teams">
@@ -350,8 +336,7 @@
               {#if team.award}
                 <div class="team-result">
                   <span class="ok">
-                    ✓ {team.award.position ? `${ordinal(team.award.position)} puesto · ` : ""}{team.award.points}
-                    puntos a cada uno
+                    ✓ {team.award.position ? `${ordinal(team.award.position)} · ` : ""}{team.award.points} pts c/u
                   </span>
                   <span class="muted small">{team.award.by}, {clock(team.award.at_ms)}</span>
                 </div>
@@ -361,12 +346,11 @@
                     class="narrow"
                     type="number"
                     min="0"
-                    placeholder="Puntos"
+                    placeholder="Pts c/u"
                     aria-label="Puntos por integrante"
                     bind:value={typed}
                     onkeydown={(e) => e.key === "Enter" && chooseTyped(team)}
                   />
-                  <span class="muted small">por integrante</span>
                   <button class="primary" onclick={() => chooseTyped(team)}>Siguiente</button>
                   <button class="ghost" onclick={() => (typingFor = null)}>Cancelar</button>
                 </div>
@@ -388,7 +372,7 @@
                     onclick={() => {
                       typingFor = team.team_id;
                       typed = "";
-                    }}>Otro valor</button
+                    }}>Otro</button
                   >
                 </div>
               {/if}
@@ -406,9 +390,7 @@
         <p class="big">
           Equipo {draft.team.name}{#if draft.position}: {ordinal(draft.position)} puesto{/if}
         </p>
-        <p>
-          {pointsOf(draft)} puntos para cada uno de sus {draft.team.members} integrantes.
-        </p>
+        <p>{pointsOf(draft)} pts × {draft.team.members} integrantes</p>
         <div class="row">
           <button class="primary" disabled={busy} onclick={saveDraft}>Confirmar</button>
           <button class="ghost" onclick={() => (draft = null)}>Cancelar</button>
@@ -418,7 +400,7 @@
   {/if}
 
   <div class="panel">
-    <h2>Programa del evento</h2>
+    <h2>Programa</h2>
     {#each schedule?.stages ?? [] as stage (stage.id)}
       {@const ended = stage.contests.filter((c) => c.state === RunState.Ended).length}
       <!-- A finished stage folds away, so the part still to come stays in view. -->
@@ -426,7 +408,7 @@
         <summary>
           <span class="stage-name">{stage.name}</span>
           <span class="muted small">
-            {#if stageDone(stage.contests)}Terminada{:else}{ended} de {stage.contests.length} terminadas{/if}
+            {#if stageDone(stage.contests)}Terminada{:else}{ended}/{stage.contests.length}{/if}
           </span>
         </summary>
         {#if stage.contests.length === 0}<p class="muted small">Sin concursos.</p>{/if}
@@ -450,11 +432,9 @@
                 <p class="muted small">
                   {kindLabel[contest.kind]}
                   {#if contest.state === RunState.Ended}
-                    · terminó a las {clock(contest.ended_at_ms)}
+                    · terminó {clock(contest.ended_at_ms)}
                   {:else if contest.state === RunState.Running}
                     · {elapsed(contest.started_at_ms)}
-                  {:else if contest.planned_start_ms}
-                    · prevista
                   {/if}
                 </p>
               </div>
@@ -465,7 +445,7 @@
                   </button>
                 {/if}
                 {#if isAdmin() && contest.state === RunState.Ended && contest.kind === ContestKind.Team}
-                  <button class="ghost" onclick={() => review(contest)}>Corregir resultados</button>
+                  <button class="ghost" onclick={() => review(contest)}>Corregir</button>
                 {/if}
                 {#if isAdmin() && contest.state !== RunState.Pending}
                   <button class="ghost" disabled={busy} onclick={() => reset(contest)}>Reiniciar</button>
@@ -477,16 +457,9 @@
       </details>
     {/each}
     {#if schedule && schedule.stages.length === 0}
-      <p class="muted">Todavía no hay etapas. Créelas en «Programa».</p>
+      <p class="muted">Sin etapas.</p>
     {/if}
   </div>
-
-  {#if running && running.contest.kind !== ContestKind.Team && board && !board.activity}
-    <p class="muted small">
-      Los colaboradores registran esta actividad escaneando con el teléfono.
-      {#if schedule?.current?.kind === ActivityKind.Scan}Los puntos aparecen en la tabla pública.{/if}
-    </p>
-  {/if}
 </section>
 
 <style>

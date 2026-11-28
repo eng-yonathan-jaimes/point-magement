@@ -24,9 +24,8 @@ Every decision taken with the organiser, and the build plan, are in
 ## How it works
 
 - **The server decides every point.** Scans, team results, manual changes and
-  cancellations all go through functions in `migrations/0001_schema.sql`,
-  each in one transaction. The ledger `point_audit` is the source of truth.
-  See ADR 0005.
+  cancellations all go through SQL functions in `migrations/`, each in one
+  transaction. The ledger `point_audit` is the source of truth. See ADR 0005.
 - **The admin runs the event live.** One activity runs at a time, started and
   ended with "Iniciar ahora" and "Terminar ahora". Every scan and result goes
   to the running activity automatically.
@@ -43,7 +42,9 @@ Every decision taken with the organiser, and the build plan, are in
 ## Getting started
 
 Setup, prerequisites and per-platform commands are in
-[docs/development.md](docs/development.md). The short version:
+[docs/development.md](docs/development.md). Once the event's server runs on
+the VPS, [docs/local_server.md](docs/local_server.md) covers working on
+your PC beside it and sending changes up. The short version:
 
 ```sh
 cargo test --workspace --all-features                  # core, phone layer
@@ -53,6 +54,8 @@ cargo run  --manifest-path crates/server/Cargo.toml    # the API
 
 ## Status
 
-Phases 0 and 1 of the plan are built and tested: the database and its rules,
-the API, the admin panel and the Android app. What remains before the event is
-Phase 2 and testing on real phones and tags; see docs/development.md.
+Phases 0 to 3 of the plan are built and tested, and most of Phase 4: the
+database and its rules, the API, the admin panel, the desktop app and the
+Android app, which runs on a real phone. What remains before the event is
+setting up the server, building the apps against its address, and the venue
+tests with real tags; see Phase 4 in docs/implementation_plan.md.

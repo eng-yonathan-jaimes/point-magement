@@ -51,10 +51,20 @@ pub async fn roster(
     let version = since.max(now - OVERLAP_MS);
 
     let rows = sqlx::query(
-        "SELECT code, participant_number, full_name(first_name, last_name) AS name, is_active
-           FROM participant
-          WHERE $1 < 0 OR updated_at > from_epoch_ms($1)
-          ORDER BY updated_at",
+        // Deleted participants go out as inactive, so a phone's copy stops
+        // answering to their number (migrations/0011). A full download has
+        // nothing old to correct and skips them.
+        "SELECT code, participant_number, name, is_active
+           FROM (SELECT code, participant_number, full_name(first_name, last_name) AS name,
+                        is_active, updated_at AS changed_at
+                   FROM participant
+                  WHERE $1 < 0 OR updated_at > from_epoch_ms($1)
+                 UNION ALL
+                 SELECT code, participant_number, name, FALSE, removed_at
+                   FROM participant_removed
+                  WHERE $1 >= 0 AND removed_at > from_epoch_ms($1)
+                    AND code NOT IN (SELECT code FROM participant)) x
+          ORDER BY changed_at",
     )
     .bind(since)
     .fetch_all(&state.db)

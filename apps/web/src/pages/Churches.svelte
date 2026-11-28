@@ -47,7 +47,7 @@
 <section class="stack">
   <div class="row spread">
     <h1>Iglesias</h1>
-    <button class="primary" onclick={() => (form = { id: null, name: "", address: "" })}>Nueva iglesia</button>
+    <button class="primary" onclick={() => (form = { id: null, name: "", address: "" })}>Nueva</button>
   </div>
   {#if error}<p class="error">{error}</p>{/if}
 
@@ -75,6 +75,6 @@
         </li>
       {/each}
     </ul>
-    {#if churches.length === 0}<p class="muted">Todavía no hay iglesias.</p>{/if}
+    {#if churches.length === 0}<p class="muted">Sin iglesias.</p>{/if}
   </div>
 </section>

@@ -30,7 +30,9 @@ In `.env`:
 
 - `DOMAIN`: the address from step 1.
 - `DB_OWNER_PASSWORD` and `API_DB_PASSWORD`: two different values from
-  `openssl rand -base64 32`.
+  `openssl rand -hex 32`. Letters and digits only: they go inside a
+  database address, where a `/`, `@` or `:` breaks it and the API stops
+  with "invalid port number".
 - `CHIP_KEY`: **the same key the phones are built with** (`pm.chipKey` in
   `apps/android/local.properties`, also `CHIP_KEY` in the repository's own
   `.env`). With any other key, no chip or QR code made so far can be read.
@@ -81,8 +83,12 @@ passed.
 
 ## 6. Day to day
 
-- **Update** after changes: `git pull && docker compose up -d --build`. The
-  migrations run first on their own, as the database owner.
+- **Update** after changes: from the development PC,
+  `.\deploy\update.ps1 -Server root@puntos.example.org`. It copies the
+  code here, takes a backup, rebuilds and restarts. The migrations run
+  first on their own, as the database owner. To try a change on your PC
+  first, on a copy of this server's data, and to go back if an update goes
+  wrong, see docs/local_server.md, section 5.
 - **Logs:** `docker compose logs -f api` (or `web`, `db`, `backup`).
 - **Check the points ledger** at any time:
   `docker compose exec db psql -U pm_owner -d point_management -c 'SELECT * FROM check_invariants();'`

@@ -16,9 +16,11 @@ activity are facts only the server can know.
 
 ## Decision
 
-All point rules live in SQL functions in `migrations/0001_schema.sql`:
-`record_scan`, `award_team_points`, `adjust_points`, `cancel_scan`,
-`start_activity` and `end_activity`. Each runs in one transaction under the
+All point rules live in SQL functions in `migrations/`: `record_scan`,
+`award_team_points`, `adjust_points`, `cancel_scan`, `start_activity` and
+`end_activity` in `0001_schema.sql`, joined later by `wipe_activity` and
+`reset_activity` (0003) and `adjust_points_once` (0006); a later migration
+that changes one replaces it whole. Each runs in one transaction under the
 locks it needs. `point_audit` is the append-only ledger; `participant_score`
 is a cache updated in the same transaction.
 

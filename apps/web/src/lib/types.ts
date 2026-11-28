@@ -190,11 +190,129 @@ export interface ImportResponse {
   errors: string[];
 }
 
+/** What deleting a participant did: who, if anyone, moved into the number. */
+export interface ParticipantDeleted {
+  number: number;
+  moved_name: string | null;
+  moved_from: number | null;
+}
+
 export interface TagResponse {
   number: number;
   name: string;
   payload: Uint8Array;
   qr_text: string;
+}
+
+/** One registration form. On save, `number` links it to that participant;
+ * `id` and `participant_id` are ignored. */
+export interface Registration {
+  id: number;
+  participant_id: number | null;
+  number: number | null;
+  submitted_at: string | null;
+  email: string | null;
+  filled_by: string | null;
+  first_name: string;
+  last_name: string | null;
+  sex: string | null;
+  doc_type: string | null;
+  doc_number: string | null;
+  birthplace: string | null;
+  birth_date: string | null;
+  age: number | null;
+  address: string | null;
+  phone: string | null;
+  shirt_size: string | null;
+  health_insurance: string | null;
+  blood_type: string | null;
+  allergies: string | null;
+  medication: string | null;
+  church: string | null;
+  pastor: string | null;
+  youth_leader: string | null;
+  accepts_rules: string | null;
+  guardian_name: string | null;
+  guardian_doc_type: string | null;
+  guardian_doc_number: string | null;
+  guardian_authorizes: string | null;
+  guardian_doc_photo: string | null;
+}
+
+export interface GuardianPermit {
+  id: number;
+  participant_id: number | null;
+  number: number | null;
+  first_name: string;
+  last_name: string | null;
+  age: number | null;
+  church: string | null;
+  pastor: string | null;
+  leader: string | null;
+  conditions: string | null;
+  guardian_name: string | null;
+  guardian_doc_type: string | null;
+  guardian_doc_number: string | null;
+  authorizes: string | null;
+  status: string | null;
+}
+
+export interface NamedRow {
+  id: number;
+  name: string;
+}
+
+export interface StaffMember {
+  id: number;
+  name: string;
+  /** Any of STAFF_ROLES, in that order. */
+  roles: string[];
+  /** The zone they serve in, 1 to 99: the "ZONA 6" on their carnet. */
+  zone: number | null;
+}
+
+/** What a staff member can be at the event, in the order a carnet prints them. */
+export const STAFF_ROLES = [
+  "Junta de zona",
+  "Pastor",
+  "Líder de zona",
+  "Líder",
+  "Departamento TI",
+  "Ingeniería de Sonido",
+  "Primeros Auxilios",
+  "Acomodación",
+  "Staff",
+] as const;
+
+export interface SizeItem {
+  sex: string | null;
+  size: string | null;
+}
+
+export interface SizeReply {
+  id: number;
+  submitted_at: string | null;
+  email: string | null;
+  filled_by: string | null;
+  items: SizeItem[];
+}
+
+export interface RegistrationBook {
+  registrations: Registration[];
+  permits: GuardianPermit[];
+  withdrawn: NamedRow[];
+  staff: StaffMember[];
+  size_replies: SizeReply[];
+}
+
+export interface RegistrationImportResponse {
+  registrations: number;
+  linked: number;
+  permits: number;
+  withdrawn: number;
+  staff: number;
+  size_replies: number;
+  notes: string[];
 }
 
 export interface User {
@@ -242,6 +360,8 @@ export const CancelStatus = { Ok: 0, AlreadyCancelled: 1 } as const;
 export type CancelStatus = (typeof CancelStatus)[keyof typeof CancelStatus];
 
 export interface PointEntry {
+  /** The ledger row; newer rows have larger ids. */
+  id: number;
   at_ms: number;
   /** Positive when points were added, negative when removed. */
   delta: number;
@@ -261,6 +381,8 @@ export interface PointEntry {
 export interface PointHistory {
   total: number;
   entries: PointEntry[];
+  /** Sent back with `after`: while unchanged, only newer rows come. */
+  revision: number;
 }
 
 export interface PointsAdjustment {
@@ -302,7 +424,6 @@ export interface AuditEntry {
 }
 
 export interface PointFeedEntry {
-  id: number;
   participant_id: number;
   participant: string;
   entry: PointEntry;

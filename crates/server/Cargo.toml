@@ -25,7 +25,9 @@ edition = "2024"
 rust-version = "1.98.1"
 license = "UNLICENSED"
 publish = false
-description = "Sync and identity server backed by PostgreSQL."
+description = "The event's API: logins, permissions, and every point rule, in PostgreSQL."
+# Plain `cargo run` starts the API, not the load test.
+default-run = "pm-server"
 
 [lints.rust]
 unsafe_code = "warn"
@@ -61,7 +63,7 @@ sha2 = "0.11.0"
 # `macros` is here only for `sqlx::migrate!`, which embeds the migrations
 # directory at compile time and needs no database. The `query!` family does
 # need a live database or an offline cache, so this crate uses the runtime
-# query API instead; see the note at the top of src/repo.rs.
+# query API instead.
 sqlx = { version = "0.9.0", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls-ring",

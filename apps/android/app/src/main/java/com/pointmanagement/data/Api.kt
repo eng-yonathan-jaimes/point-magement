@@ -109,45 +109,55 @@ class Api(private val baseUrl: String) {
         }
 
     /**
-     * Sends GET request.
-     * "/v1/churches" -> Reply(body = [bytes])
+     * Sends GET request; [read] turns the answer into what the caller needs
+     * on the same background thread, since decoding a list of hundreds of
+     * participants on the main thread would make the screen stutter.
+     * ("/v1/churches", ::decodeChurches) -> [ChurchView("Central"), ..]
      */
-    suspend fun get(path: String, etag: String? = null): Reply = call(path, null, etag)
+    suspend fun <T> get(path: String, read: (ByteArray) -> T): T = exchange(path) { read(it.body) }
 
     /**
-     * Sends POST request.
-     * ("/v1/scans", [bytes]) -> Reply(body = [bytes])
+     * Sends POST request, read off the main thread as [get] is.
+     * ("/v1/churches", [bytes], ::decodeSaved) -> 5
      */
-    suspend fun post(path: String, body: ByteArray?): Reply = call(path, body ?: ByteArray(0), null)
+    suspend fun <T> post(path: String, body: ByteArray?, read: (ByteArray) -> T): T =
+        exchange(path, body ?: ByteArray(0)) { read(it.body) }
 
     /**
-     * Performs HTTP call.
+     * Sends a request and hands [read] the whole reply, with its timing and
+     * tag, still off the main thread. GET without a [body].
+     * ("/v1/activity/current", etag = "\"a1\"") { it.notModified } -> true
+     */
+    suspend fun <T> exchange(path: String, body: ByteArray? = null, etag: String? = null, read: (Reply) -> T): T =
+        withContext(Dispatchers.IO) { read(call(path, body, etag)) }
+
+    /**
+     * Performs HTTP call, blocking.
      * ("/v1/me", null, null) -> Reply (throws ApiException on 4xx)
      */
-    private suspend fun call(path: String, body: ByteArray?, etag: String?): Reply =
-        withContext(Dispatchers.IO) {
-            val builder = Request.Builder()
-                .url(baseUrl.trimEnd('/') + path)
-                .header("x-pm-protocol", protocol)
-            token?.let { builder.header("authorization", "Bearer $it") }
-            etag?.let { builder.header("if-none-match", it) }
-            if (body != null) builder.post(body.toRequestBody(MSGPACK)) else builder.get()
+    private fun call(path: String, body: ByteArray?, etag: String?): Reply {
+        val builder = Request.Builder()
+            .url(baseUrl.trimEnd('/') + path)
+            .header("x-pm-protocol", protocol)
+        token?.let { builder.header("authorization", "Bearer $it") }
+        etag?.let { builder.header("if-none-match", it) }
+        if (body != null) builder.post(body.toRequestBody(MSGPACK)) else builder.get()
 
-            val sent = SystemClock.elapsedRealtime()
-            http.newCall(builder.build()).execute().use { resp ->
-                val bytes = resp.body.bytes()
-                val received = SystemClock.elapsedRealtime()
-                if (!resp.isSuccessful && resp.code != 304) {
-                    throw ApiException(resp.code, decodeErrorCode(bytes), decodeError(bytes))
-                }
-                Reply(
-                    code = resp.code,
-                    body = bytes,
-                    sentAtMs = sent,
-                    receivedAtMs = received,
-                    serverTimeMs = resp.header("x-pm-server-time")?.toLongOrNull(),
-                    etag = resp.header("etag"),
-                )
+        val sent = SystemClock.elapsedRealtime()
+        http.newCall(builder.build()).execute().use { resp ->
+            val bytes = resp.body.bytes()
+            val received = SystemClock.elapsedRealtime()
+            if (!resp.isSuccessful && resp.code != 304) {
+                throw ApiException(resp.code, decodeErrorCode(bytes), decodeError(bytes))
             }
+            return Reply(
+                code = resp.code,
+                body = bytes,
+                sentAtMs = sent,
+                receivedAtMs = received,
+                serverTimeMs = resp.header("x-pm-server-time")?.toLongOrNull(),
+                etag = resp.header("etag"),
+            )
         }
+    }
 }

@@ -34,8 +34,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
@@ -86,7 +84,6 @@ import uniffi.pm_ffi.ActivityScreen
 import uniffi.pm_ffi.NumberView
 import uniffi.pm_ffi.PermissionView
 import uniffi.pm_ffi.ProgramItemView
-import uniffi.pm_ffi.RunStateView
 import uniffi.pm_ffi.TeamBoardView
 import uniffi.pm_ffi.TeamCardView
 
@@ -117,7 +114,7 @@ fun HomeScreen(state: AppState, controller: Controller, nfcPresent: Boolean, nfc
         TopAppBar(
             title = {
                 Column {
-                    Text(if (tab == Tab.SCAN) activity?.name ?: "Sin actividad en curso" else tabTitle(tab), maxLines = 1)
+                    Text(if (tab == Tab.SCAN) activity?.name ?: "Sin actividad" else tabTitle(tab), maxLines = 1)
                     Text(
                         text = when {
                             !state.online -> "Sin conexión · ${state.pending} por enviar"
@@ -203,18 +200,14 @@ private fun tabIcon(tab: Tab): ImageVector = when (tab) {
 
 /**
  * Shows idle state.
- * online, nothing running -> "Conectado · esperando la siguiente actividad"
+ * online, nothing running -> "Nada en curso", "Conectado"
  */
 @Composable
 private fun Idle(controller: Controller, online: Boolean) {
     // What comes next, from the program, so staff know what to get ready for.
     var next by remember { mutableStateOf<Pair<String, ProgramItemView>?>(null) }
     ReloadOn(controller, setOf("schedule", "activity")) {
-        controller.admin.attempt {
-            next = controller.admin.program().firstNotNullOfOrNull { stage ->
-                stage.items.firstOrNull { it.state == RunStateView.PENDING }?.let { stage.name to it }
-            }
-        }
+        controller.admin.attempt { next = firstPending(controller.admin.program()) }
     }
 
     Column(
@@ -224,38 +217,20 @@ private fun Idle(controller: Controller, online: Boolean) {
     ) {
         WaitingBadge(online)
         Spacer(Modifier.height(24.dp))
-        Text(
-            "No hay actividad en curso",
-            fontSize = 24.sp,
-            fontWeight = FontWeight.SemiBold,
-            textAlign = TextAlign.Center,
-        )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "La pantalla cambiará sola cuando el administrador inicie la siguiente.",
-            fontSize = 16.sp,
-            lineHeight = 22.sp,
-            color = Muted,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.widthIn(max = 300.dp),
-        )
+        Text("Nada en curso", fontSize = 24.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
 
         next?.let { (stage, item) ->
             Spacer(Modifier.height(32.dp))
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                border = BorderStroke(1.dp, Accent.copy(alpha = 0.5f)),
-                modifier = Modifier.widthIn(max = 340.dp).fillMaxWidth(),
-            ) {
+            Panel(Modifier.widthIn(max = 340.dp), border = BorderStroke(1.dp, Accent.copy(alpha = 0.5f))) {
                 Column(
                     Modifier.fillMaxWidth().padding(vertical = 16.dp, horizontal = 20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Text("SIGUIENTE", fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp, color = Accent)
+                    SectionLabel("Siguiente", color = Accent)
                     Text(item.name, fontSize = 20.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                     Text(
-                        listOfNotNull(stage, item.plannedStartMs?.let { "prevista a las ${clock(it)}" }).joinToString(" · "),
+                        listOfNotNull(stage, item.plannedStartMs?.let { clock(it) }).joinToString(" · "),
                         color = Muted,
                         textAlign = TextAlign.Center,
                     )
@@ -268,7 +243,7 @@ private fun Idle(controller: Controller, online: Boolean) {
             Box(Modifier.size(8.dp).background(if (online) Ok else Warn, CircleShape))
             Spacer(Modifier.width(8.dp))
             Text(
-                if (online) "Conectado · esperando la siguiente actividad" else "Sin conexión · se pondrá al día con la señal",
+                if (online) "Conectado" else "Sin conexión",
                 fontSize = 13.sp,
                 color = Muted,
             )
@@ -314,7 +289,7 @@ private fun WaitingBadge(online: Boolean) {
 
 // ------------------------------------------------------------------ scanning
 
-private val inputs = listOf(Input.CHIP to "Chip", Input.QR to "Código QR", Input.TYPED to "Número")
+private val inputs = listOf(Input.CHIP to "Chip", Input.QR to "QR", Input.TYPED to "Número")
 
 /**
  * Shows scan pane.
@@ -351,9 +326,9 @@ private fun ScanPane(state: AppState, controller: Controller, nfcPresent: Boolea
         when (state.input) {
             Input.CHIP -> {
                 val hint = when {
-                    !nfcPresent -> "Este teléfono no tiene NFC. Use «Código QR» o «Número»."
-                    !nfcEnabled() -> "Active NFC en los ajustes del teléfono."
-                    else -> "Acerque el chip de la camiseta"
+                    !nfcPresent -> "Sin NFC. Use QR o Número."
+                    !nfcEnabled() -> "Active NFC en ajustes."
+                    else -> "Acerque el chip"
                 }
                 Text(hint, Modifier.padding(16.dp), style = MaterialTheme.typography.titleMedium)
                 results()
@@ -375,12 +350,8 @@ private fun ScanPane(state: AppState, controller: Controller, nfcPresent: Boolea
     }
 
     cancelAsk?.let { card ->
-        ReasonDialog(
-            title = "¿Anular este registro?",
-            message = "${cardTitle(card)} perderá los ${card.points ?: 0} puntos de este registro. " +
-                "Los puestos de los demás no cambian, y no se podrá volver a registrar en esta actividad.",
-            confirm = "Anular",
-            suggestions = CancelReasons,
+        CancelScanDialog(
+            message = "${cardTitle(card)}: −${card.points ?: 0} puntos. No podrá registrarse de nuevo en esta actividad.",
             onConfirm = { reason ->
                 cancelAsk = null
                 controller.cancelCard(card, reason)
@@ -464,7 +435,7 @@ private fun TypedEntry(controller: Controller, latest: ScanCard?, onCancel: (Sca
                 contentAlignment = Alignment.Center,
             ) {
                 if (text.isEmpty()) {
-                    Text("Número de la camiseta", fontSize = 22.sp, color = Muted)
+                    Text("Número", fontSize = 22.sp, color = Muted)
                 } else {
                     Text(text, fontSize = 60.sp, fontWeight = FontWeight.Bold, letterSpacing = 4.sp, maxLines = 1)
                 }
@@ -473,8 +444,8 @@ private fun TypedEntry(controller: Controller, latest: ScanCard?, onCancel: (Sca
             Box(Modifier.fillMaxWidth().height(NameHeight), contentAlignment = Alignment.Center) {
                 Text(
                     when {
-                        text.isEmpty() -> "Si el chip o el código QR no se pueden leer, marque el número."
-                        missing -> "Nadie tiene el número $text en este teléfono."
+                        text.isEmpty() -> ""
+                        missing -> "#$text no existe"
                         ready == null -> "" // still looking, or still typing
                         !ready.active -> "${ready.name} (inactivo)"
                         else -> ready.name
@@ -541,7 +512,7 @@ private fun LastResult(card: ScanCard?, onCancel: (() -> Unit)? = null) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (card == null) {
-            Text("Aquí aparece el último registro", color = Muted)
+            Text("Sin registros", color = Muted)
             return@Row
         }
         Column(Modifier.weight(1f)) {
@@ -578,11 +549,11 @@ private fun cardTitle(card: ScanCard): String =
 private fun cardLabel(card: ScanCard): Pair<String, Color> = when (card.status) {
     CardStatus.SENDING -> "Enviando…" to Warn
     CardStatus.OK -> (card.points?.let { "+$it puntos" } ?: "Registrado") to Ok
-    CardStatus.DUPLICATE, CardStatus.LOCAL_DUPLICATE -> "Ya registrado en esta actividad" to Bad
-    CardStatus.UNKNOWN_CODE -> "Participante desconocido" to Bad
-    CardStatus.NO_ACTIVITY -> "No había actividad en curso" to Bad
+    CardStatus.DUPLICATE, CardStatus.LOCAL_DUPLICATE -> "Ya registrado" to Bad
+    CardStatus.UNKNOWN_CODE -> "Desconocido" to Bad
+    CardStatus.NO_ACTIVITY -> "Sin actividad" to Bad
     CardStatus.BAD_TAG -> "No se pudo leer" to Bad
-    CardStatus.CANCELLED -> "Anulado · se quitaron ${card.points ?: 0} puntos" to Muted
+    CardStatus.CANCELLED -> "Anulado · −${card.points ?: 0}" to Muted
 }
 
 /**
@@ -592,10 +563,7 @@ private fun cardLabel(card: ScanCard): Pair<String, Color> = when (card.status) 
 @Composable
 private fun ResultCard(card: ScanCard, onCancel: (() -> Unit)? = null) {
     val (label, color) = cardLabel(card)
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+    Panel {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(14.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
@@ -630,11 +598,11 @@ private fun TeamPane(board: TeamBoardView?, busy: Boolean, controller: Controlle
     var typing by remember { mutableStateOf<TeamCardView?>(null) }
 
     if (board == null) {
-        Text("Cargando equipos…", Modifier.padding(16.dp))
+        Text("Cargando…", Modifier.padding(16.dp))
         return
     }
     if (board.teams.isEmpty()) {
-        Text("No tiene equipos asignados en esta etapa.", Modifier.padding(16.dp))
+        Text("Sin equipos asignados.", Modifier.padding(16.dp))
         return
     }
 
@@ -648,15 +616,10 @@ private fun TeamPane(board: TeamBoardView?, busy: Boolean, controller: Controlle
         Modifier.fillMaxSize().padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        // The explanation and the points table once, instead of on every team.
+        // The points table once, instead of on every team.
         item(key = "legend") {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+            Panel {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Toque el puesto en que quedó cada equipo. Cada integrante recibe los puntos de ese puesto.")
-                    Text("PUNTOS POR PUESTO", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Muted)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -673,17 +636,12 @@ private fun TeamPane(board: TeamBoardView?, busy: Boolean, controller: Controlle
                             )
                         }
                     }
-                    Text("$awarded de ${board.teams.size} equipos con resultado", fontSize = 13.sp, color = Muted)
+                    Text("$awarded/${board.teams.size} con resultado", fontSize = 13.sp, color = Muted)
                 }
             }
         }
         items(board.teams, key = { it.teamId }) { team ->
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = if (team.award != null) Color(0xFF1E3326) else MaterialTheme.colorScheme.surface,
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+            Panel(color = if (team.award != null) Color(0xFF1E3326) else MaterialTheme.colorScheme.surface) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Equipo ${team.name}", fontWeight = FontWeight.SemiBold, fontSize = 18.sp, modifier = Modifier.weight(1f))
@@ -691,9 +649,9 @@ private fun TeamPane(board: TeamBoardView?, busy: Boolean, controller: Controlle
                     }
                     val award = team.award
                     if (award != null) {
-                        val place = award.position?.let { "$it.º puesto · " } ?: ""
-                        Text("✓ $place${award.points} puntos a cada uno", color = Ok, fontWeight = FontWeight.SemiBold)
-                        Text("Registrado por ${award.by}", fontSize = 13.sp, color = Muted)
+                        val place = award.position?.let { "$it.º · " } ?: ""
+                        Text("✓ $place${award.points} pts c/u", color = Ok, fontWeight = FontWeight.SemiBold)
+                        Text(award.by, fontSize = 13.sp, color = Muted)
                     } else {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -706,7 +664,7 @@ private fun TeamPane(board: TeamBoardView?, busy: Boolean, controller: Controlle
                                     modifier = Modifier.alpha(if (holders.containsKey(step.position)) 0.6f else 1f),
                                 ) { Text("${step.position}.º", fontSize = 18.sp, fontWeight = FontWeight.SemiBold) }
                             }
-                            TextButton(onClick = { typing = team }) { Text("Otro valor") }
+                            TextButton(onClick = { typing = team }) { Text("Otro") }
                         }
                     }
                 }
@@ -723,7 +681,7 @@ private fun TeamPane(board: TeamBoardView?, busy: Boolean, controller: Controlle
                 OutlinedTextField(
                     value = text,
                     onValueChange = { v -> text = v.filter(Char::isDigit).take(5) },
-                    label = { Text("Puntos por integrante") },
+                    label = { Text("Puntos c/u") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                 )
@@ -749,7 +707,7 @@ private fun TeamPane(board: TeamBoardView?, busy: Boolean, controller: Controlle
                         fontSize = 20.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Text("${p.points} puntos para cada uno de sus ${p.team.members} integrantes.", fontSize = 16.sp)
+                    Text("${p.points} pts × ${p.team.members} integrantes", fontSize = 16.sp)
                 }
             },
             confirmButton = {

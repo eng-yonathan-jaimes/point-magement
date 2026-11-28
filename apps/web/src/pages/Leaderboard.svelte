@@ -50,16 +50,16 @@
   <!-- This page hides the panel's menu, and the desktop app has no browser
        back button: staff who came from the panel need a way back. -->
   {#if session.me}
-    <a class="button back" href={`#${router.lastPanel}`}>← Volver al panel</a>
+    <a class="button back" href={`#${router.lastPanel}`}>← Panel</a>
   {/if}
   <h1>Tabla de posiciones</h1>
   <input
     class="search"
-    placeholder="Buscar por número o nombre"
+    placeholder="Buscar"
     bind:value={search}
     oninput={searchSoon}
   />
-  {#if offline}<p class="muted small">Sin conexión; mostrando los últimos datos.</p>{/if}
+  {#if offline}<p class="muted small">Sin conexión</p>{/if}
 
   <table>
     <thead>

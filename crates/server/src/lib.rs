@@ -1,8 +1,8 @@
 //! API server for the event points system.
 //!
 //! The server decides every point. The rules themselves live in PL/pgSQL in
-//! `migrations/0001_schema.sql`, where each award runs in one transaction
-//! under the right locks (ADR 0005). This crate authenticates the caller,
+//! `migrations/`, where each award runs in one transaction under the right
+//! locks (ADR 0005). This crate authenticates the caller,
 //! checks permissions, decodes compact MessagePack, calls those functions,
 //! and encodes the answer.
 

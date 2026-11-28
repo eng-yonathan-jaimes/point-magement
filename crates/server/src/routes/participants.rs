@@ -1,10 +1,14 @@
 //! Participants: list, register, edit, and the payload for their chip and QR
 //! code.
 
+use std::collections::HashSet;
+
 use axum::extract::{Path, State};
 use pm_core::chip::{self, qr_text};
 use pm_core::ids::{from_hex16, to_hex};
-use pm_core::wire::{Participant, ParticipantInput, Permission, Saved, TagResponse};
+use pm_core::wire::{
+    Participant, ParticipantDeleted, ParticipantInput, Permission, Saved, TagResponse,
+};
 use sqlx::{Postgres, Row, Transaction};
 
 use crate::AppState;
@@ -51,18 +55,16 @@ pub async fn create(
     Msgpack(input): Msgpack<ParticipantInput>,
 ) -> ApiResult<Msgpack<Saved>> {
     user.require(Permission::RegisterParticipants)?;
-    let clean = validate(&input)?;
+    let person = NewParticipant {
+        clean: validate(&input)?,
+        number: input.number,
+        age: input.age,
+        church_id: input.church_id,
+    };
 
     let mut tx = state.db.begin().await?;
-    let id = insert(
-        &mut tx,
-        &clean,
-        input.number,
-        input.age,
-        input.church_id,
-        user.id,
-    )
-    .await?;
+    // One person in, one id out.
+    let id = insert_all(&mut tx, &[person], user.id).await?[0];
     super::audit::record(
         &mut *tx,
         user.id,
@@ -122,6 +124,69 @@ pub async fn update(
     tx.commit().await?;
 
     Ok(Msgpack(Saved { id }))
+}
+
+/// Deletes a participant with no points history. The one with the highest
+/// number takes the deleted number (migrations/0011). Admins only.
+/// POST /v1/participants/42/delete (#5) -> { number: 5, moved_name: "Daniela Chaparro", moved_from: 143 }
+pub async fn delete(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<i32>,
+) -> ApiResult<Msgpack<ParticipantDeleted>> {
+    user.require_admin()?;
+    let mut tx = state.db.begin().await?;
+    let name: Option<String> = sqlx::query_scalar(
+        "SELECT full_name(first_name, last_name) FROM participant WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let r = sqlx::query("SELECT * FROM delete_participant($1)")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    match r.get::<String, _>("status").as_str() {
+        "ok" => {}
+        "has_points" => {
+            return Err(ApiError::BadRequest(
+                "Tiene puntos o registros: no se puede eliminar. Márquelo como inactivo."
+                    .to_owned(),
+            ));
+        }
+        _ => return Err(ApiError::NotFound),
+    }
+    let number: i32 = r.get("deleted_number");
+    let moved_from: Option<i32> = r.get("moved_from");
+    let moved_name: Option<String> = match r.get::<Option<i32>, _>("moved_id") {
+        Some(moved) => {
+            sqlx::query_scalar(
+                "SELECT full_name(first_name, last_name) FROM participant WHERE id = $1",
+            )
+            .bind(moved)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+        None => None,
+    };
+    super::audit::record(
+        &mut *tx,
+        user.id,
+        "delete",
+        "participant",
+        Some(id.to_string()),
+        Some(serde_json::json!({
+            "name": format!("#{number} {}", name.unwrap_or_default()),
+            "moved": moved_name.as_ref().map(|m| format!("{m} (#{} → #{number})", moved_from.unwrap_or_default())),
+        })),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Msgpack(ParticipantDeleted {
+        number,
+        moved_name,
+        moved_from,
+    }))
 }
 
 /// Returns chip tag.
@@ -222,48 +287,88 @@ pub fn check_number(n: i32) -> ApiResult<()> {
     }
 }
 
-/// Inserts one participant.
-/// { first_name: "Ana", number: None } -> id 42, number 18
-pub async fn insert(
+/// A participant to add, already checked.
+pub struct NewParticipant {
+    pub clean: Clean,
+    /// `None` takes the next free number.
+    pub number: Option<i32>,
+    pub age: Option<i32>,
+    pub church_id: Option<i32>,
+}
+
+/// Inserts participants in one statement, in order. Those without a number
+/// get the next ones after the highest taken so far, as if added one by
+/// one, skipping any number another of them asks for.
+/// [Ana (none), Luis (#4)] with #1..#3 taken -> ids of Ana #5 and Luis #4
+pub async fn insert_all(
     tx: &mut Transaction<'static, Postgres>,
-    clean: &Clean,
-    input_number: Option<i32>,
-    age: Option<i32>,
-    church_id: Option<i32>,
+    people: &[NewParticipant],
     created_by: i32,
-) -> ApiResult<i32> {
+) -> ApiResult<Vec<i32>> {
+    let asked: HashSet<i32> = people.iter().filter_map(|p| p.number).collect();
+    for &n in &asked {
+        check_number(n)?;
+    }
+
+    // Two registrations at once must not both take the same next number.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pm.participant_number'))")
         .execute(&mut **tx)
         .await?;
-
-    let number = match input_number {
-        Some(n) => {
-            check_number(n)?;
-            n
-        }
-        None => {
-            sqlx::query_scalar::<_, i32>(
-                "SELECT COALESCE(MAX(participant_number), 0) + 1 FROM participant",
-            )
+    let mut last: i32 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(participant_number), 0) FROM participant")
             .fetch_one(&mut **tx)
-            .await?
-        }
-    };
+            .await?;
+    let mut numbers = Vec::with_capacity(people.len());
+    for p in people {
+        let n = match p.number {
+            Some(n) => n,
+            None => next_free(last, &asked)?,
+        };
+        last = last.max(n);
+        numbers.push(n);
+    }
 
-    let code = to_hex(&chip::new_code()?);
-    let id: i32 = sqlx::query_scalar(
+    let codes = people
+        .iter()
+        .map(|_| Ok(to_hex(&chip::new_code()?)))
+        .collect::<ApiResult<Vec<_>>>()?;
+    let ids = sqlx::query_scalar(
         "INSERT INTO participant
                 (participant_number, code, first_name, last_name, age, church_id, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+         SELECT p.number, p.code, p.first_name, p.last_name, p.age, p.church_id, $7
+           FROM unnest($1::INT[], $2::TEXT[], $3::TEXT[], $4::TEXT[], $5::INT[], $6::INT[])
+                    WITH ORDINALITY AS p (number, code, first_name, last_name, age, church_id, n)
+          ORDER BY p.n
+         RETURNING id",
     )
-    .bind(number)
-    .bind(code)
-    .bind(&clean.first_name)
-    .bind(&clean.last_name)
-    .bind(age)
-    .bind(church_id)
+    .bind(&numbers)
+    .bind(&codes)
+    .bind(
+        people
+            .iter()
+            .map(|p| p.clean.first_name.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .bind(
+        people
+            .iter()
+            .map(|p| p.clean.last_name.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .bind(people.iter().map(|p| p.age).collect::<Vec<_>>())
+    .bind(people.iter().map(|p| p.church_id).collect::<Vec<_>>())
     .bind(created_by)
-    .fetch_one(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    Ok(id)
+    Ok(ids)
+}
+
+/// The first number after `last` that no one in the same batch asks for.
+/// (3, {4}) -> 5
+fn next_free(last: i32, asked: &HashSet<i32>) -> ApiResult<i32> {
+    let none_left = || ApiError::BadRequest("No quedan números de participante libres".to_owned());
+    let first = last.checked_add(1).ok_or_else(none_left)?;
+    (first..=i32::MAX)
+        .find(|n| !asked.contains(n))
+        .ok_or_else(none_left)
 }

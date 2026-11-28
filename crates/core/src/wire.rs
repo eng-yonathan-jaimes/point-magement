@@ -25,7 +25,7 @@ use crate::error::{Error, Result};
 use crate::ids::ClientScanId;
 
 /// Wire protocol version. See the module docs before changing any type here.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Header every client request carries, holding [`PROTOCOL_VERSION`].
 pub const PROTOCOL_HEADER: &str = "x-pm-protocol";
@@ -638,6 +638,18 @@ pub struct ImportResponse {
     pub errors: Vec<String>,
 }
 
+/// What deleting a participant did. The one with the highest number takes
+/// the deleted number, so numbers stay 1..N.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParticipantDeleted {
+    /// The number that was deleted, and that `moved_name` now has.
+    pub number: i32,
+    /// Who moved into it, if anyone: they need a new printed carnet.
+    pub moved_name: Option<String>,
+    /// The number they had before.
+    pub moved_from: Option<i32>,
+}
+
 /// What goes on a participant's chip and QR code.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TagResponse {
@@ -648,6 +660,130 @@ pub struct TagResponse {
     pub payload: Vec<u8>,
     /// The same payload as text, for the QR code.
     pub qr_text: String,
+}
+
+// =========================================================== registrations
+//
+// The sign-up workbook, loaded by an admin (migrations/0010). Admins only:
+// it holds health and contact data, minors' included.
+
+/// One registration form, linked to its participant when matched.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Registration {
+    pub id: i32,
+    pub participant_id: Option<i32>,
+    /// The linked participant's number.
+    pub number: Option<i32>,
+    /// "2026-10-22 08:31", the form's local time.
+    pub submitted_at: Option<String>,
+    pub email: Option<String>,
+    pub filled_by: Option<String>,
+    pub first_name: String,
+    pub last_name: Option<String>,
+    pub sex: Option<String>,
+    pub doc_type: Option<String>,
+    pub doc_number: Option<String>,
+    pub birthplace: Option<String>,
+    /// "2010-02-12".
+    pub birth_date: Option<String>,
+    pub age: Option<i32>,
+    pub address: Option<String>,
+    pub phone: Option<String>,
+    pub shirt_size: Option<String>,
+    pub health_insurance: Option<String>,
+    pub blood_type: Option<String>,
+    pub allergies: Option<String>,
+    pub medication: Option<String>,
+    pub church: Option<String>,
+    pub pastor: Option<String>,
+    pub youth_leader: Option<String>,
+    pub accepts_rules: Option<String>,
+    pub guardian_name: Option<String>,
+    pub guardian_doc_type: Option<String>,
+    pub guardian_doc_number: Option<String>,
+    pub guardian_authorizes: Option<String>,
+    /// Link to the photo of the guardian's ID.
+    pub guardian_doc_photo: Option<String>,
+}
+
+/// A minor's guardian permit being followed up.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardianPermit {
+    pub id: i32,
+    pub participant_id: Option<i32>,
+    pub number: Option<i32>,
+    pub first_name: String,
+    pub last_name: Option<String>,
+    pub age: Option<i32>,
+    pub church: Option<String>,
+    pub pastor: Option<String>,
+    pub leader: Option<String>,
+    pub conditions: Option<String>,
+    pub guardian_name: Option<String>,
+    pub guardian_doc_type: Option<String>,
+    pub guardian_doc_number: Option<String>,
+    pub authorizes: Option<String>,
+    /// "done", "asked", "waiting", "no need", as written in the workbook.
+    pub status: Option<String>,
+}
+
+/// A name on a plain list: who withdrew, the staff.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedRow {
+    pub id: i32,
+    pub name: String,
+}
+
+/// A staff member and what they do at the event, for their carnet.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaffMember {
+    pub id: i32,
+    pub name: String,
+    /// Any of STAFF_ROLES in crates/server/src/routes/registrations.rs,
+    /// in that order.
+    pub roles: Vec<String>,
+    /// The zone they serve in, 1 to 99: the "ZONA 6" on their carnet.
+    pub zone: Option<i32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SizeItem {
+    pub sex: Option<String>,
+    pub size: Option<String>,
+}
+
+/// One reply to the shirt size sheet.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SizeReply {
+    pub id: i32,
+    pub submitted_at: Option<String>,
+    pub email: Option<String>,
+    pub filled_by: Option<String>,
+    pub items: Vec<SizeItem>,
+}
+
+/// Everything loaded from the workbook, for the admin's page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrationBook {
+    pub registrations: Vec<Registration>,
+    pub permits: Vec<GuardianPermit>,
+    pub withdrawn: Vec<NamedRow>,
+    pub staff: Vec<StaffMember>,
+    pub size_replies: Vec<SizeReply>,
+}
+
+/// What an upload of the workbook loaded.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistrationImportResponse {
+    pub registrations: i32,
+    /// Registrations matched to a participant.
+    pub linked: i32,
+    pub permits: i32,
+    pub withdrawn: i32,
+    pub staff: i32,
+    pub size_replies: i32,
+    /// Spanish notes: rows not linked, sheets not found.
+    pub notes: Vec<String>,
 }
 
 // =================================================================== users
@@ -733,6 +869,9 @@ impl EntrySource {
 /// One row of a participant's points ledger.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PointEntry {
+    /// The ledger row. Newer rows have larger ids, so a client holding rows
+    /// up to one asks only for those after it.
+    pub id: i64,
     pub at_ms: i64,
     /// Positive when points were added, negative when removed.
     pub delta: i32,
@@ -757,6 +896,10 @@ pub struct PointEntry {
 pub struct PointHistory {
     pub total: i32,
     pub entries: Vec<PointEntry>,
+    /// Changes whenever rows already sent change: a scan cancelled, an
+    /// activity reset or deleted. Sent back with `after`, it gets only the
+    /// rows added since; once it has changed, the whole history again.
+    pub revision: i64,
 }
 
 /// Points added (positive `delta`) or removed (negative) by hand.
@@ -838,10 +981,10 @@ pub struct AuditEntry {
     pub what: String,
 }
 
-/// One row of the points ledger of everyone, newest first.
+/// One row of the points ledger of everyone, newest first. Pages go by
+/// `entry.id`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PointFeedEntry {
-    pub id: i64,
     pub participant_id: i32,
     /// "#12 Ana Gómez".
     pub participant: String,
@@ -1208,7 +1351,16 @@ mod tests {
             ParticipantInput,
             ImportRequest,
             ImportResponse,
+            ParticipantDeleted,
             TagResponse,
+            Registration,
+            GuardianPermit,
+            NamedRow,
+            StaffMember,
+            SizeItem,
+            SizeReply,
+            RegistrationBook,
+            RegistrationImportResponse,
             User,
             UserInput,
             LeaderRow,
@@ -1404,6 +1556,7 @@ mod tests {
                     total: 35,
                     entries: vec![
                         PointEntry {
+                            id: 912,
                             at_ms: 1_795_000_090_000,
                             delta: -5,
                             requested: Some(10),
@@ -1417,6 +1570,7 @@ mod tests {
                             cancelled: false,
                         },
                         PointEntry {
+                            id: 37,
                             at_ms: 1_795_000_000_000,
                             delta: 40,
                             requested: None,
@@ -1430,6 +1584,7 @@ mod tests {
                             cancelled: false,
                         },
                     ],
+                    revision: 4,
                 },
             ),
         ]);

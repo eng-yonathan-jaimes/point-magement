@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
@@ -42,6 +43,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -63,17 +65,30 @@ fun WriteChipScreen(chip: WriteChip, controller: Controller) {
         Modifier.fillMaxSize().padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text("Grabar chip de camiseta", style = MaterialTheme.typography.headlineSmall)
-        Text(
-            "Prepara una camiseta antes del evento. Escriba el número del participante, " +
-                "toque «Buscar» y acerque un chip nuevo al teléfono. Desde entonces, al " +
-                "acercar ese chip se reconoce a esa persona.",
-        )
+        Text("Grabar chip", style = MaterialTheme.typography.headlineSmall)
+        // Read the carnet's QR, then hold the chip to the phone. The camera
+        // is off while a card is loaded, so it cannot wander onto the next
+        // card on the sheet and change whose code goes on the chip.
+        val waitingForChip = chip.payload != null && !chip.done
+        if (waitingForChip) {
+            Column(
+                Modifier.fillMaxWidth().height(240.dp),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text("#${chip.number}", fontSize = 56.sp, fontWeight = FontWeight.Bold)
+                Text(chip.name ?: "", fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+            }
+        } else {
+            QrScanner(
+                onCode = { controller.loadTagFromQr(it) },
+                modifier = Modifier.fillMaxWidth().height(240.dp),
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
                 value = number,
                 onValueChange = { v -> number = v.filter(Char::isDigit).take(6) },
-                label = { Text("Número del participante") },
+                label = { Text("Número") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.weight(1f),
@@ -89,6 +104,13 @@ fun WriteChipScreen(chip: WriteChip, controller: Controller) {
             fontWeight = FontWeight.SemiBold,
             color = if (chip.done) Ok else MaterialTheme.colorScheme.onSurface,
         )
+        if (waitingForChip) {
+            OutlinedButton(
+                enabled = !chip.busy,
+                onClick = controller::resetWriteChip,
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Leer otro carnet") }
+        }
         OutlinedButton(onClick = controller::closeWriteChip, modifier = Modifier.fillMaxWidth()) {
             Text("Volver")
         }
@@ -119,12 +141,13 @@ fun QrScanner(onCode: (String) -> Unit, modifier: Modifier = Modifier) {
     LaunchedEffect(Unit) { if (!granted) ask.launch(Manifest.permission.CAMERA) }
 
     if (!granted) {
-        Text("Permita el uso de la cámara para leer códigos QR.", Modifier.padding(16.dp))
+        Text("Permita usar la cámara.", Modifier.padding(16.dp))
         return
     }
 
-    // Frames are handed over on their own thread: on the main thread they
-    // arrive many times a second and leave taps on the screen waiting.
+    // Frames are handed over, decoded and released on their own thread: on
+    // the main thread they arrive many times a second and leave taps on the
+    // screen waiting.
     val analysisThread = remember { Executors.newSingleThreadExecutor() }
     val reader = remember {
         BarcodeScanning.getClient(
@@ -153,23 +176,23 @@ fun QrScanner(onCode: (String) -> Unit, modifier: Modifier = Modifier) {
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
                 analysis.setAnalyzer(analysisThread) { frame ->
-                    val media = frame.image
-                    if (media == null) {
-                        frame.close()
-                        return@setAnalyzer
-                    }
-                    val input = InputImage.fromMediaImage(media, frame.imageInfo.rotationDegrees)
-                    reader.process(input)
-                        .addOnSuccessListener { codes ->
-                            val value = codes.firstOrNull()?.rawValue ?: return@addOnSuccessListener
-                            val now = SystemClock.elapsedRealtime()
-                            if (value != last || now - lastAt > SAME_CODE_PAUSE_MS) {
-                                last = value
-                                lastAt = now
-                                latestOnCode(value)
-                            }
+                    frame.use {
+                        val media = frame.image ?: return@setAnalyzer
+                        val input = InputImage.fromMediaImage(media, frame.imageInfo.rotationDegrees)
+                        // Waiting here keeps one frame in hand at a time; newer
+                        // ones replace each other until this one is released.
+                        val codes = runCatching { Tasks.await(reader.process(input)) }.getOrNull()
+                        // Exactly one code in view. With two cards in the frame
+                        // (a sheet of four, a row of shirts) neither is read,
+                        // rather than whichever the decoder happened to list first.
+                        val value = codes?.singleOrNull()?.rawValue ?: return@setAnalyzer
+                        val now = SystemClock.elapsedRealtime()
+                        if (value != last || now - lastAt > SAME_CODE_PAUSE_MS) {
+                            last = value
+                            lastAt = now
+                            latestOnCode(value)
                         }
-                        .addOnCompleteListener { frame.close() }
+                    }
                 }
                 provider.unbindAll()
                 provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)

@@ -12,15 +12,15 @@ import {
 
 export const groupingLabel: Record<Grouping, string> = {
   [Grouping.Individual]: "Individual",
-  [Grouping.Blocks]: "Bloques de números",
+  [Grouping.Blocks]: "Bloques",
   [Grouping.LastDigit]: "Último dígito",
   [Grouping.EvenOdd]: "Pares e impares",
 };
 
 export const kindLabel: Record<ContestKind, string> = {
-  [ContestKind.RankedScan]: "Escaneo por orden de llegada",
-  [ContestKind.FixedScan]: "Escaneo con puntos fijos",
-  [ContestKind.Team]: "Resultado por equipos",
+  [ContestKind.RankedScan]: "Orden de llegada",
+  [ContestKind.FixedScan]: "Puntos fijos",
+  [ContestKind.Team]: "Por equipos",
 };
 
 export const stateLabel: Record<RunState, string> = {
@@ -31,28 +31,28 @@ export const stateLabel: Record<RunState, string> = {
 
 export const permissionLabel: Record<Permission, string> = {
   [Permission.Scan]: "Escanear",
-  [Permission.RegisterParticipants]: "Registrar participantes",
-  [Permission.ManualPoints]: "Sumar o restar puntos",
-  [Permission.ManageSchedule]: "Manejar el programa",
+  [Permission.RegisterParticipants]: "Participantes",
+  [Permission.ManualPoints]: "Puntos a mano",
+  [Permission.ManageSchedule]: "Programa",
 };
 
 export const controlMessage: Record<ControlStatus, string> = {
   [ControlStatus.Ok]: "Listo",
-  [ControlStatus.AlreadyRunning]: "Esa actividad ya está en curso",
-  [ControlStatus.AlreadyEnded]: "Esa actividad ya terminó",
-  [ControlStatus.OtherRunning]: "Primero termine la actividad en curso",
-  [ControlStatus.NotRunning]: "Esa actividad no está en curso",
+  [ControlStatus.AlreadyRunning]: "Ya está en curso",
+  [ControlStatus.AlreadyEnded]: "Ya terminó",
+  [ControlStatus.OtherRunning]: "Termine primero la actual",
+  [ControlStatus.NotRunning]: "No está en curso",
 };
 
 export const awardMessage: Record<AwardStatus, string> = {
   [AwardStatus.Ok]: "Resultado guardado",
   [AwardStatus.AlreadyProcessed]: "Resultado guardado",
-  [AwardStatus.AlreadyAwarded]: "Este equipo ya tiene resultado",
-  [AwardStatus.NotTeamActivity]: "Esta actividad no es por equipos",
-  [AwardStatus.NotRunning]: "La actividad no está en curso",
-  [AwardStatus.WrongStage]: "Ese equipo no pertenece a esta etapa",
-  [AwardStatus.NotAssigned]: "Ese equipo no le fue asignado",
-  [AwardStatus.NoPointsForPosition]: "No hay puntos definidos para ese puesto",
+  [AwardStatus.AlreadyAwarded]: "Ya tiene resultado",
+  [AwardStatus.NotTeamActivity]: "No es por equipos",
+  [AwardStatus.NotRunning]: "No está en curso",
+  [AwardStatus.WrongStage]: "Equipo de otra etapa",
+  [AwardStatus.NotAssigned]: "Equipo no asignado",
+  [AwardStatus.NoPointsForPosition]: "Puesto sin puntos",
 };
 
 /** Every time is shown on the event's own clock, whatever the viewer's. */
@@ -162,10 +162,10 @@ export function deviceName(label: string): string {
 
 export const entrySourceLabel: Record<EntrySource, string> = {
   [EntrySource.Nfc]: "Chip",
-  [EntrySource.Qr]: "Código QR",
-  [EntrySource.Typed]: "Número escrito",
+  [EntrySource.Qr]: "QR",
+  [EntrySource.Typed]: "Número",
   [EntrySource.Manual]: "A mano",
-  [EntrySource.System]: "Reclasificación automática",
+  [EntrySource.System]: "Automático",
 };
 
 /**
@@ -178,5 +178,4 @@ export function errorText(e: unknown): string {
 }
 
 /** Added to every question about undoing something that already gave points. */
-export const TAKES_POINTS =
-  "Se quitarán todos los puntos y resultados que dio, a todos los participantes. Esto no se puede deshacer.";
+export const TAKES_POINTS = "Se quitarán todos sus puntos. No se puede deshacer.";

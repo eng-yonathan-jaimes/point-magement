@@ -14,6 +14,10 @@
 //! An import is all or nothing. If any row is wrong, nothing is saved and
 //! every problem comes back with its row number, so the organiser fixes the
 //! file once and imports again.
+//!
+//! However long the file, saving it takes the same few statements: the
+//! churches it names are found and created together, then every participant
+//! goes in with one insert.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
@@ -22,7 +26,7 @@ use axum::extract::State;
 use calamine::{Data, Reader, Xlsx};
 use pm_core::wire::{ImportRequest, ImportResponse, ParticipantInput, Permission};
 
-use super::participants::{Clean, insert, validate};
+use super::participants::{NewParticipant, insert_all, validate};
 use crate::AppState;
 use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
@@ -30,6 +34,8 @@ use crate::msgpack::Msgpack;
 
 /// Most rows accepted in one file.
 const MAX_ROWS: usize = 5_000;
+/// The longest church name the database holds.
+const MAX_CHURCH: usize = 150;
 
 /// One data row, as read.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -72,25 +78,19 @@ pub async fn import(
     }
 
     let mut tx = state.db.begin().await?;
-    let mut churches: HashMap<String, i32> = HashMap::new();
-    let mut imported = 0;
-
-    for good in checked.into_iter().flatten() {
-        let church_id = match &good.church {
-            None => None,
-            Some(name) => Some(church_id(&mut tx, &mut churches, name).await?),
-        };
-        insert(
-            &mut tx,
-            &good.clean,
-            good.number,
-            good.age,
-            church_id,
-            user.id,
-        )
-        .await?;
-        imported += 1;
-    }
+    let good: Vec<Good> = checked.into_iter().flatten().collect();
+    let churches = church_ids(&mut tx, good.iter().filter_map(|g| g.church.as_deref())).await?;
+    let people: Vec<NewParticipant> = good
+        .into_iter()
+        .map(|g| NewParticipant {
+            church_id: g
+                .church
+                .and_then(|name| churches.get(&normalize(&name)).copied()),
+            ..g.person
+        })
+        .collect();
+    let imported = i32::try_from(insert_all(&mut tx, &people, user.id).await?.len())
+        .map_err(|e| ApiError::Internal(e.into()))?;
 
     super::audit::record(
         &mut *tx,
@@ -109,11 +109,9 @@ pub async fn import(
     }))
 }
 
-/// A row that passed every check.
+/// A row that passed every check, with the church it names, if any.
 struct Good {
-    clean: Clean,
-    number: Option<i32>,
-    age: Option<i32>,
+    person: NewParticipant,
     church: Option<String>,
 }
 
@@ -162,44 +160,69 @@ fn check(rows: &[Row], existing: &HashSet<i32>) -> Vec<Result<Good, String>> {
             let clean = validate(&input).map_err(|e| at(&lowercase_first(&e.to_string())))?;
 
             let church = Some(r.church.trim().to_owned()).filter(|c| !c.is_empty());
+            if church
+                .as_ref()
+                .is_some_and(|c| c.chars().count() > MAX_CHURCH)
+            {
+                return Err(at(&format!(
+                    "el nombre de la iglesia admite hasta {MAX_CHURCH} caracteres"
+                )));
+            }
             Ok(Good {
-                clean,
-                number,
-                age,
+                person: NewParticipant {
+                    clean,
+                    number,
+                    age,
+                    church_id: None,
+                },
                 church,
             })
         })
         .collect()
 }
 
-/// Finds or creates church.
-/// "central" -> 5 (existing "Central")
-async fn church_id(
+/// Finds or creates every church named, keyed by [`normalize`]: the file's
+/// first spelling of each stands for the rest, and matches a saved church
+/// whatever its case. Two statements, however many names.
+/// `["Central", "central", "Norte"]` with "CENTRAL" saved as 5 -> `{"central": 5, "norte": 9}`
+async fn church_ids<'a>(
     tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
-    cache: &mut HashMap<String, i32>,
-    name: &str,
-) -> ApiResult<i32> {
-    let key = normalize(name);
-    if let Some(&id) = cache.get(&key) {
-        return Ok(id);
+    names: impl Iterator<Item = &'a str>,
+) -> ApiResult<HashMap<String, i32>> {
+    let mut keys = HashSet::new();
+    let firsts: Vec<&str> = names.filter(|name| keys.insert(normalize(name))).collect();
+    if firsts.is_empty() {
+        return Ok(HashMap::new());
     }
-    let found: Option<i32> = sqlx::query_scalar(
-        "SELECT id FROM church WHERE lower(name) = lower($1) ORDER BY id LIMIT 1",
+
+    let found: Vec<(String, Option<i32>)> = sqlx::query_as(
+        "SELECT w.name,
+                (SELECT c.id FROM church c WHERE lower(c.name) = lower(w.name)
+                  ORDER BY c.id LIMIT 1)
+           FROM unnest($1::TEXT[]) AS w (name)",
     )
-    .bind(name)
-    .fetch_optional(&mut **tx)
+    .bind(&firsts)
+    .fetch_all(&mut **tx)
     .await?;
-    let id = match found {
-        Some(id) => id,
-        None => {
-            sqlx::query_scalar("INSERT INTO church (name) VALUES ($1) RETURNING id")
-                .bind(name)
-                .fetch_one(&mut **tx)
-                .await?
-        }
+    let missing: Vec<&str> = found
+        .iter()
+        .filter(|(_, id)| id.is_none())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let made: Vec<(String, i32)> = if missing.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as("INSERT INTO church (name) SELECT unnest($1::TEXT[]) RETURNING name, id")
+            .bind(&missing)
+            .fetch_all(&mut **tx)
+            .await?
     };
-    cache.insert(key, id);
-    Ok(id)
+
+    Ok(found
+        .iter()
+        .filter_map(|(name, id)| id.map(|id| (normalize(name), id)))
+        .chain(made.iter().map(|(name, id)| (normalize(name), *id)))
+        .collect())
 }
 
 // ----------------------------------------------------------------- parsing

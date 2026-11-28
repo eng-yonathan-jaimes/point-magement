@@ -37,21 +37,21 @@ class Admin(private val api: Api, private val sessionGone: () -> Unit) {
      * Loads event program.
      * () -> [ProgramStageView("Day 1"), ..]
      */
-    suspend fun program(): List<ProgramStageView> = decodeProgram(api.get("/v1/schedule").body)
+    suspend fun program(): List<ProgramStageView> = api.get("/v1/schedule", ::decodeProgram)
 
     /**
      * Starts an activity.
      * 4 -> ControlResultView(outcome = OK)
      */
     suspend fun start(activityId: Int): ControlResultView =
-        decodeControl(api.post("/v1/activities/$activityId/start", null).body)
+        api.post("/v1/activities/$activityId/start", null, ::decodeControl)
 
     /**
      * Ends an activity.
      * 4 -> ControlResultView(outcome = OK)
      */
     suspend fun end(activityId: Int): ControlResultView =
-        decodeControl(api.post("/v1/activities/$activityId/end", null).body)
+        api.post("/v1/activities/$activityId/end", null, ::decodeControl)
 
     /**
      * Loads the leaderboard.
@@ -60,14 +60,14 @@ class Admin(private val api: Api, private val sessionGone: () -> Unit) {
     suspend fun leaderboard(search: String): LeaderboardView {
         val q = search.trim()
         val filter = if (q.isEmpty()) "" else "&search=" + URLEncoder.encode(q, "UTF-8")
-        return decodeLeaderboard(api.get("/v1/leaderboard?limit=200$filter").body)
+        return api.get("/v1/leaderboard?limit=200$filter", ::decodeLeaderboard)
     }
 
     /**
      * Loads participant list.
      * () -> [ParticipantView(number = 17), ..]
      */
-    suspend fun participants(): List<ParticipantView> = decodeParticipants(api.get("/v1/participants").body)
+    suspend fun participants(): List<ParticipantView> = api.get("/v1/participants", ::decodeParticipants)
 
     /**
      * Saves a participant.
@@ -83,14 +83,14 @@ class Admin(private val api: Api, private val sessionGone: () -> Unit) {
         active: Boolean,
     ): Int {
         val body = encodeParticipant(number, firstName.trim(), lastName.trim(), age, churchId, active)
-        return decodeSaved(api.post(if (id == null) "/v1/participants" else "/v1/participants/$id", body).body)
+        return api.post(if (id == null) "/v1/participants" else "/v1/participants/$id", body, ::decodeSaved)
     }
 
     /**
      * Loads church list.
      * () -> [ChurchView("Central"), ..]
      */
-    suspend fun churches(): List<ChurchView> = decodeChurches(api.get("/v1/churches").body)
+    suspend fun churches(): List<ChurchView> = api.get("/v1/churches", ::decodeChurches)
 
     /**
      * Saves a church.
@@ -98,15 +98,19 @@ class Admin(private val api: Api, private val sessionGone: () -> Unit) {
      */
     suspend fun saveChurch(id: Int?, name: String, address: String?): Int {
         val body = encodeChurch(name.trim(), address?.trim()?.ifEmpty { null })
-        return decodeSaved(api.post(if (id == null) "/v1/churches" else "/v1/churches/$id", body).body)
+        return api.post(if (id == null) "/v1/churches" else "/v1/churches/$id", body, ::decodeSaved)
     }
 
     /**
-     * Loads a participant's points ledger.
-     * 17 -> PointHistoryView(total = 35, entries = [..])
+     * Loads a participant's points ledger: all of it, or, given the history
+     * already [held], only the rows written since. The server answers in
+     * full instead when rows already held have changed (a new revision).
+     * (17, null) -> PointHistoryView(total = 35, entries = [..]); (17, held) -> rows after its newest
      */
-    suspend fun history(participantId: Int): PointHistoryView =
-        decodePointHistory(api.get("/v1/participants/$participantId/history").body)
+    suspend fun history(participantId: Int, held: PointHistoryView?): PointHistoryView {
+        val since = held?.let { "?after=${it.entries.firstOrNull()?.id ?: 0}&revision=${it.revision}" } ?: ""
+        return api.get("/v1/participants/$participantId/history$since", ::decodePointHistory)
+    }
 
     /**
      * Adds (positive) or removes (negative) points by hand. Reuse [requestId]
@@ -115,7 +119,7 @@ class Admin(private val api: Api, private val sessionGone: () -> Unit) {
      */
     suspend fun adjustPoints(participantId: Int, requestId: String, delta: Int, reason: String): PointsAdjustedView {
         val body = encodePointsAdjustment(requestId, delta, reason.trim())
-        return decodePointsAdjusted(api.post("/v1/participants/$participantId/points", body).body)
+        return api.post("/v1/participants/$participantId/points", body, ::decodePointsAdjusted)
     }
 
     /**
@@ -123,7 +127,7 @@ class Admin(private val api: Api, private val sessionGone: () -> Unit) {
      * ("0b7e…", "Camiseta equivocada") -> CancelResultView(removed = 10)
      */
     suspend fun cancelScan(scan: String, reason: String): CancelResultView =
-        decodeCancelScan(api.post("/v1/scans/cancel", encodeCancelScan(scan, reason.trim())).body)
+        api.post("/v1/scans/cancel", encodeCancelScan(scan, reason.trim()), ::decodeCancelScan)
 
     /**
      * Runs, returns error.

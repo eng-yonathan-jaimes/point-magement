@@ -8,8 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -29,8 +28,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -41,7 +38,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -52,7 +48,6 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,11 +58,15 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import com.pointmanagement.data.Admin
 import com.pointmanagement.data.Controller
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.conflate
-import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import uniffi.pm_ffi.ChurchView
 import uniffi.pm_ffi.ContestKindView
 import uniffi.pm_ffi.ControlOutcome
@@ -80,9 +79,6 @@ import uniffi.pm_ffi.ProgramItemView
 import uniffi.pm_ffi.ProgramStageView
 import uniffi.pm_ffi.RunStateView
 import uniffi.pm_ffi.newRequestId
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 // Admin screens: the same options as the web panel, laid out for a phone.
 // Each one loads when shown and again whenever the server announces a
@@ -91,72 +87,43 @@ import java.util.Locale
 private val Line = Color(0xFF2B313D)
 
 /**
- * Reloads on change.
- * (controller, {"churches"}) -> reload() on "churches"
- */
-@Composable
-internal fun ReloadOn(controller: Controller, topics: Set<String>, key: Any? = Unit, reload: suspend () -> Unit) {
-    val latest by rememberUpdatedState(reload)
-    LaunchedEffect(key) {
-        latest()
-        controller.changes.filter { it == "all" || it in topics }.conflate().collect { latest() }
-    }
-}
-
-/**
- * Shows error text.
- * "Sin conexión" -> red text, null -> nothing
- */
-@Composable
-private fun ErrorText(error: String?) {
-    if (error != null) Text(error, color = Bad, modifier = Modifier.padding(vertical = 4.dp))
-}
-
-private val timeFormat = SimpleDateFormat("h:mm a", Locale.forLanguageTag("es-CO"))
-
-/**
- * Formats clock time.
- * 1700000000000 -> "3:42 p. m."
- */
-internal fun clock(ms: Long?): String = ms?.let { timeFormat.format(Date(it)) } ?: ""
-
-/**
- * Describes elapsed time.
- * 12 minutes ago -> "hace 12 min"
- */
-private fun elapsed(since: Long?, now: Long): String {
-    if (since == null) return ""
-    val mins = ((now - since) / 60_000).coerceAtLeast(0)
-    return when {
-        mins < 1 -> "hace un momento"
-        mins < 60 -> "hace $mins min"
-        else -> "hace ${mins / 60} h ${mins % 60} min"
-    }
-}
-
-/**
  * Labels contest kind.
- * TEAM -> "Resultado por equipos"
+ * TEAM -> "Por equipos"
  */
 private fun kindLabel(kind: ContestKindView) = when (kind) {
-    ContestKindView.RANKED_SCAN -> "Escaneo por orden de llegada"
-    ContestKindView.FIXED_SCAN -> "Escaneo con puntos fijos"
-    ContestKindView.TEAM -> "Resultado por equipos"
+    ContestKindView.RANKED_SCAN -> "Orden de llegada"
+    ContestKindView.FIXED_SCAN -> "Puntos fijos"
+    ContestKindView.TEAM -> "Por equipos"
 }
 
 /**
  * Words control outcome.
- * OTHER_RUNNING -> "Primero termine la actividad en curso"
+ * OTHER_RUNNING -> "Termine primero la actual"
  */
 private fun controlMessage(outcome: ControlOutcome) = when (outcome) {
     ControlOutcome.OK -> null
-    ControlOutcome.ALREADY_RUNNING -> "Esa actividad ya está en curso"
-    ControlOutcome.ALREADY_ENDED -> "Esa actividad ya terminó"
-    ControlOutcome.OTHER_RUNNING -> "Primero termine la actividad en curso"
-    ControlOutcome.NOT_RUNNING -> "Esa actividad no está en curso"
+    ControlOutcome.ALREADY_RUNNING -> "Ya está en curso"
+    ControlOutcome.ALREADY_ENDED -> "Ya terminó"
+    ControlOutcome.OTHER_RUNNING -> "Termine primero la actual"
+    ControlOutcome.NOT_RUNNING -> "No está en curso"
 }
 
+/**
+ * Names a participant.
+ * ParticipantView(17, "Ana", "Gómez") -> "#17 Ana Gómez"
+ */
+private fun ParticipantView.label() = "#$number $firstName $lastName"
+
 // ------------------------------------------------------------------ en vivo
+
+/**
+ * The next activity to start, with its stage's name.
+ * [Etapa 1: Oración (ended), Carrera (pending)] -> ("Etapa 1", Carrera)
+ */
+internal fun firstPending(program: List<ProgramStageView>): Pair<String, ProgramItemView>? =
+    program.firstNotNullOfOrNull { stage ->
+        stage.items.firstOrNull { it.state == RunStateView.PENDING }?.let { stage.name to it }
+    }
 
 /** Starting or ending an activity, waiting for confirmation. */
 private data class Control(val item: ProgramItemView, val start: Boolean)
@@ -173,12 +140,17 @@ fun LiveScreen(controller: Controller, canControl: Boolean) {
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var ask by remember { mutableStateOf<Control?>(null) }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var now by remember { mutableLongStateOf(controller.serverNow()) }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(30_000)
-            now = System.currentTimeMillis()
+    // "hace 12 min" moves on while the screen is shown, and is right again
+    // the moment it comes back.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                now = controller.serverNow()
+                delay(30_000)
+            }
         }
     }
     ReloadOn(controller, setOf("schedule", "activity")) {
@@ -187,7 +159,7 @@ fun LiveScreen(controller: Controller, canControl: Boolean) {
 
     val all = program.orEmpty().flatMap { s -> s.items.map { s.name to it } }
     val running = all.firstOrNull { it.second.state == RunStateView.RUNNING }
-    val next = all.firstOrNull { it.second.state == RunStateView.PENDING }
+    val next = firstPending(program.orEmpty())
     val done = all.count { it.second.state == RunStateView.ENDED }
 
     LazyColumn(
@@ -204,7 +176,7 @@ fun LiveScreen(controller: Controller, canControl: Boolean) {
                     val (stage, item) = running
                     Text(item.name, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                     Text("$stage · ${kindLabel(item.kind)}", color = Muted)
-                    Text("Empezó a las ${clock(item.startedAtMs)} · ${elapsed(item.startedAtMs, now)}", fontSize = 13.sp, color = Muted)
+                    Text("Empezó ${elapsed(item.startedAtMs, now)}", fontSize = 13.sp, color = Muted)
                     if (canControl) {
                         Button(
                             onClick = { ask = Control(item, start = false) },
@@ -224,10 +196,10 @@ fun LiveScreen(controller: Controller, canControl: Boolean) {
                     val (stage, item) = next
                     Text(item.name, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                     Text("$stage · ${kindLabel(item.kind)}", color = Muted)
-                    item.plannedStartMs?.let { Text("Prevista para las ${clock(it)}", fontSize = 13.sp, color = Muted) }
+                    item.plannedStartMs?.let { Text("A las ${clock(it)}", fontSize = 13.sp, color = Muted) }
                     if (canControl) {
                         if (running != null) {
-                            Text("Termine primero la actividad en curso.", fontSize = 13.sp, color = Muted)
+                            Text("Termine primero la actual.", fontSize = 13.sp, color = Muted)
                         } else {
                             Button(
                                 onClick = { ask = Control(item, start = true) },
@@ -248,7 +220,7 @@ fun LiveScreen(controller: Controller, canControl: Boolean) {
                         trackColor = Line,
                         modifier = Modifier.fillMaxWidth().height(8.dp),
                     )
-                    Text("$done de ${all.size} actividades terminadas", fontSize = 13.sp, color = Muted)
+                    Text("$done/${all.size} terminadas", fontSize = 13.sp, color = Muted)
                 }
             }
         }
@@ -258,7 +230,7 @@ fun LiveScreen(controller: Controller, canControl: Boolean) {
                 Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(stage.name.uppercase(), fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.weight(1f))
                     Text(
-                        if (stage.items.isNotEmpty() && ended == stage.items.size) "Terminada" else "$ended de ${stage.items.size}",
+                        if (stage.items.isNotEmpty() && ended == stage.items.size) "Terminada" else "$ended/${stage.items.size}",
                         fontSize = 13.sp,
                         color = Muted,
                     )
@@ -275,7 +247,7 @@ fun LiveScreen(controller: Controller, canControl: Boolean) {
             }
         }
         if (program?.isEmpty() == true) {
-            item { Text("Todavía no hay etapas. Créelas en el panel de administración.", color = Muted) }
+            item { Text("Sin etapas.", color = Muted) }
         }
     }
 
@@ -283,12 +255,7 @@ fun LiveScreen(controller: Controller, canControl: Boolean) {
         AlertDialog(
             onDismissRequest = { ask = null },
             title = { Text(if (a.start) "¿Iniciar ahora?" else "¿Terminar ahora?") },
-            text = {
-                Text(
-                    a.item.name + if (a.start) "" else "\n\nLos escaneos posteriores no contarán.",
-                    fontSize = 18.sp,
-                )
-            },
+            text = { Text(a.item.name, fontSize = 18.sp) },
             confirmButton = {
                 Button(enabled = !busy, onClick = {
                     ask = null
@@ -312,22 +279,13 @@ fun LiveScreen(controller: Controller, canControl: Boolean) {
 
 /**
  * Draws highlight card.
- * ("En curso", true) -> filled card
+ * ("En curso", true) -> outlined card
  */
 @Composable
 private fun HeroCard(label: String, highlight: Boolean, content: @Composable () -> Unit) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, if (highlight) Accent else Line),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+    Panel(border = BorderStroke(1.dp, if (highlight) Accent else Line)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-                label.uppercase(),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                color = if (highlight) Accent else Muted,
-            )
+            SectionLabel(label, color = if (highlight) Accent else Muted)
             content()
         }
     }
@@ -357,7 +315,7 @@ private fun TimelineRow(item: ProgramItemView, isNext: Boolean, now: Long, canSt
             },
             contentAlignment = Alignment.Center,
         ) {
-            if (ended) Text("✓", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color(0xFF12141A))
+            if (ended) Text("✓", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Ink)
         }
         Column(Modifier.weight(1f).padding(bottom = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -374,7 +332,7 @@ private fun TimelineRow(item: ProgramItemView, isNext: Boolean, now: Long, canSt
             }
             Text(
                 kindLabel(item.kind) + when {
-                    ended -> " · terminó a las ${clock(item.endedAtMs)}"
+                    ended -> " · terminó ${clock(item.endedAtMs)}"
                     running -> " · ${elapsed(item.startedAtMs, now)}"
                     else -> ""
                 },
@@ -398,7 +356,7 @@ private fun Tag(text: String, filled: Boolean) {
         text.uppercase(),
         fontSize = 10.sp,
         fontWeight = FontWeight.Bold,
-        color = if (filled) Color(0xFF12141A) else Accent,
+        color = if (filled) Ink else Accent,
         modifier = Modifier
             .then(if (filled) Modifier.background(Accent, RoundedCornerShape(50)) else Modifier.border(1.dp, Accent, RoundedCornerShape(50)))
             .padding(horizontal = 8.dp, vertical = 1.dp),
@@ -427,7 +385,7 @@ fun BoardScreen(controller: Controller) {
         OutlinedTextField(
             value = search,
             onValueChange = { search = it.take(40) },
-            label = { Text("Buscar por número o nombre") },
+            label = { Text("Buscar") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
         )
@@ -510,21 +468,18 @@ fun PeopleScreen(controller: Controller, canRegister: Boolean, canManual: Boolea
         }
         if (canRegister) {
             OutlinedButton(onClick = controller::openWriteChip, modifier = Modifier.fillMaxWidth()) {
-                Text("Grabar chip de camiseta")
+                Text("Grabar chip")
             }
         }
         ErrorText(error)
-        people?.let { Text("${shown.size} de ${it.size} participantes", fontSize = 13.sp, color = Muted, modifier = Modifier.padding(top = 6.dp)) }
+        people?.let { Text("${shown.size} de ${it.size}", fontSize = 13.sp, color = Muted, modifier = Modifier.padding(top = 6.dp)) }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 8.dp)) {
             items(shown, key = { it.id }) { p ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    modifier = Modifier.fillMaxWidth().clickable { if (canRegister) editing = Editing(p) else pointsOf = p },
-                ) {
+                Panel(Modifier.clickable { if (canRegister) editing = Editing(p) else pointsOf = p }) {
                     Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(
-                                "#${p.number} ${p.firstName} ${p.lastName}",
+                                p.label(),
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (p.active) MaterialTheme.colorScheme.onSurface else Muted,
                             )
@@ -554,6 +509,50 @@ fun PeopleScreen(controller: Controller, canRegister: Boolean, canManual: Boolea
 }
 
 /**
+ * A form in a dialog that saves to the server: "Guardar" waits for
+ * [canSave], a refusal shows under the fields, and it closes once saved.
+ * ("Nueva iglesia", save) -> dialog; saved -> onDone()
+ */
+@Composable
+private fun EditDialog(
+    admin: Admin,
+    title: String,
+    canSave: Boolean,
+    save: suspend () -> Unit,
+    onDone: () -> Unit,
+    fields: @Composable ColumnScope.() -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDone,
+        title = { Text(title) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                fields()
+                ErrorText(error)
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !busy && canSave,
+                onClick = {
+                    scope.launch {
+                        busy = true
+                        error = admin.attempt(save)
+                        busy = false
+                        if (error == null) onDone()
+                    }
+                },
+            ) { Text(if (busy) "Guardando…" else "Guardar") }
+        },
+        dismissButton = { TextButton(onClick = onDone) { Text("Cancelar") } },
+    )
+}
+
+/**
  * Edits a participant.
  * ParticipantView(17) -> dialog with fields
  */
@@ -566,77 +565,59 @@ private fun ParticipantDialog(
     onPoints: (() -> Unit)?,
 ) {
     val admin = controller.admin
-    val scope = rememberCoroutineScope()
     var number by remember { mutableStateOf(person?.number?.toString() ?: "") }
     var first by remember { mutableStateOf(person?.firstName ?: "") }
     var last by remember { mutableStateOf(person?.lastName ?: "") }
     var age by remember { mutableStateOf(person?.age?.toString() ?: "") }
     var churchId by remember { mutableStateOf(person?.churchId) }
     var active by remember { mutableStateOf(person?.active ?: true) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
 
-    AlertDialog(
-        onDismissRequest = onDone,
-        title = { Text(if (person == null) "Nuevo participante" else "Participante #${person.number}") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = number,
-                    onValueChange = { number = it.filter(Char::isDigit).take(6) },
-                    label = { Text(if (person == null) "Número (vacío: el siguiente libre)" else "Número") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                )
-                OutlinedTextField(value = first, onValueChange = { first = it.take(60) }, label = { Text("Nombre") }, singleLine = true)
-                OutlinedTextField(value = last, onValueChange = { last = it.take(60) }, label = { Text("Apellido") }, singleLine = true)
-                OutlinedTextField(
-                    value = age,
-                    onValueChange = { age = it.filter(Char::isDigit).take(3) },
-                    label = { Text("Edad") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                )
-                ChurchPicker(churches, churchId) { churchId = it }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Activo", modifier = Modifier.weight(1f))
-                    Switch(checked = active, onCheckedChange = { active = it })
-                }
-                if (person != null) {
-                    onPoints?.let { TextButton(onClick = it) { Text("Puntos e historial") } }
-                    TextButton(onClick = {
-                        onDone()
-                        controller.loadTag(person.number)
-                    }) { Text("Grabar el chip de esta camiseta") }
-                }
-                ErrorText(error)
-            }
+    EditDialog(
+        admin = admin,
+        title = if (person == null) "Nuevo participante" else "Participante #${person.number}",
+        canSave = first.isNotBlank() && last.isNotBlank(),
+        save = {
+            admin.saveParticipant(
+                id = person?.id,
+                number = number.toIntOrNull(),
+                firstName = first,
+                lastName = last,
+                age = age.toIntOrNull(),
+                churchId = churchId,
+                active = active,
+            )
         },
-        confirmButton = {
-            Button(
-                enabled = !busy && first.isNotBlank() && last.isNotBlank(),
-                onClick = {
-                    scope.launch {
-                        busy = true
-                        error = admin.attempt {
-                            admin.saveParticipant(
-                                id = person?.id,
-                                number = number.toIntOrNull(),
-                                firstName = first,
-                                lastName = last,
-                                age = age.toIntOrNull(),
-                                churchId = churchId,
-                                active = active,
-                            )
-                        }
-                        busy = false
-                        if (error == null) onDone()
-                    }
-                },
-            ) { Text(if (busy) "Guardando…" else "Guardar") }
-        },
-        dismissButton = { TextButton(onClick = onDone) { Text("Cancelar") } },
-    )
+        onDone = onDone,
+    ) {
+        OutlinedTextField(
+            value = number,
+            onValueChange = { number = it.filter(Char::isDigit).take(6) },
+            label = { Text(if (person == null) "Número (opcional)" else "Número") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        )
+        OutlinedTextField(value = first, onValueChange = { first = it.take(60) }, label = { Text("Nombre") }, singleLine = true)
+        OutlinedTextField(value = last, onValueChange = { last = it.take(60) }, label = { Text("Apellido") }, singleLine = true)
+        OutlinedTextField(
+            value = age,
+            onValueChange = { age = it.filter(Char::isDigit).take(3) },
+            label = { Text("Edad") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        )
+        ChurchPicker(churches, churchId) { churchId = it }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Activo", modifier = Modifier.weight(1f))
+            Switch(checked = active, onCheckedChange = { active = it })
+        }
+        if (person != null) {
+            onPoints?.let { TextButton(onClick = it) { Text("Puntos") } }
+            TextButton(onClick = {
+                onDone()
+                controller.loadTag(person.number)
+            }) { Text("Grabar chip") }
+        }
+    }
 }
 
 /**
@@ -684,15 +665,12 @@ fun ChurchesScreen(controller: Controller) {
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(churches?.let { "${it.size} iglesias" } ?: "", color = Muted, modifier = Modifier.weight(1f))
-            Button(onClick = { creating = true }) { Text("Nueva iglesia") }
+            Button(onClick = { creating = true }) { Text("Nueva") }
         }
         ErrorText(error)
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 8.dp)) {
             items(churches.orEmpty(), key = { it.id }) { c ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    modifier = Modifier.fillMaxWidth().clickable { editing = c },
-                ) {
+                Panel(Modifier.clickable { editing = c }) {
                     Column(Modifier.padding(14.dp)) {
                         Text(c.name, fontWeight = FontWeight.SemiBold)
                         c.address?.let { Text(it, fontSize = 13.sp, color = Muted) }
@@ -717,93 +695,36 @@ fun ChurchesScreen(controller: Controller) {
 @Composable
 private fun ChurchDialog(controller: Controller, church: ChurchView?, onDone: () -> Unit) {
     val admin = controller.admin
-    val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf(church?.name ?: "") }
     var address by remember { mutableStateOf(church?.address ?: "") }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
 
-    AlertDialog(
-        onDismissRequest = onDone,
-        title = { Text(if (church == null) "Nueva iglesia" else "Editar iglesia") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = name, onValueChange = { name = it.take(80) }, label = { Text("Nombre") }, singleLine = true)
-                OutlinedTextField(value = address, onValueChange = { address = it.take(120) }, label = { Text("Dirección (opcional)") }, singleLine = true)
-                ErrorText(error)
-            }
-        },
-        confirmButton = {
-            Button(enabled = !busy && name.isNotBlank(), onClick = {
-                scope.launch {
-                    busy = true
-                    error = admin.attempt { admin.saveChurch(church?.id, name, address) }
-                    busy = false
-                    if (error == null) onDone()
-                }
-            }) { Text(if (busy) "Guardando…" else "Guardar") }
-        },
-        dismissButton = { TextButton(onClick = onDone) { Text("Cancelar") } },
-    )
+    EditDialog(
+        admin = admin,
+        title = if (church == null) "Nueva iglesia" else "Editar iglesia",
+        canSave = name.isNotBlank(),
+        save = { admin.saveChurch(church?.id, name, address) },
+        onDone = onDone,
+    ) {
+        OutlinedTextField(value = name, onValueChange = { name = it.take(80) }, label = { Text("Nombre") }, singleLine = true)
+        OutlinedTextField(value = address, onValueChange = { address = it.take(120) }, label = { Text("Dirección") }, singleLine = true)
+    }
 }
 
 // ------------------------------------------------------------ puntos a mano
 
-/** Common reasons for cancelling a scan, one tap each. */
-internal val CancelReasons = listOf("Camiseta equivocada", "Escaneo por error", "Actividad equivocada")
-
-/**
- * Asks why before something that takes points away; the reason is kept in
- * the ledger. Common reasons are one tap, and anything can be typed.
- */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun ReasonDialog(
-    title: String,
-    message: String,
-    confirm: String,
-    suggestions: List<String>,
-    onConfirm: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var reason by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(message)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    suggestions.forEach { s -> SuggestionChip(onClick = { reason = s }, label = { Text(s) }) }
-                }
-                OutlinedTextField(
-                    value = reason,
-                    onValueChange = { reason = it.take(200) },
-                    label = { Text("Motivo") },
-                    singleLine = true,
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                enabled = reason.isNotBlank(),
-                onClick = { onConfirm(reason) },
-                colors = ButtonDefaults.buttonColors(containerColor = Bad),
-            ) { Text(confirm, color = Color.White) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Volver") } },
-    )
-}
-
-private val dateTimeFormat = SimpleDateFormat("EEE d MMM, h:mm a", Locale.forLanguageTag("es-CO"))
-
 private fun sourceLabel(source: EntrySourceView) = when (source) {
     EntrySourceView.NFC -> "Chip"
-    EntrySourceView.QR -> "Código QR"
-    EntrySourceView.TYPED -> "Número escrito"
+    EntrySourceView.QR -> "QR"
+    EntrySourceView.TYPED -> "Número"
     EntrySourceView.MANUAL -> "A mano"
-    EntrySourceView.SYSTEM -> "Reclasificación automática"
+    EntrySourceView.SYSTEM -> "Automático"
 }
+
+/**
+ * What loads a history in full: anything after a reconnection, and the
+ * activity and staff names its rows show.
+ */
+private val ReloadAll = setOf("all", "schedule", "users")
 
 /**
  * One participant's points on the phone: the total, adding or removing by
@@ -816,6 +737,8 @@ fun PointsScreen(controller: Controller, person: ParticipantView, canChange: Boo
     val admin = controller.admin
     val scope = rememberCoroutineScope()
     var history by remember { mutableStateOf<PointHistoryView?>(null) }
+    // Each load builds on the one before, so they take turns.
+    val loading = remember { Mutex() }
     var error by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -826,9 +749,27 @@ fun PointsScreen(controller: Controller, person: ParticipantView, canChange: Boo
     var requestId by remember { mutableStateOf(newRequestId()) }
     var cancelling by remember { mutableStateOf<PointEntryView?>(null) }
 
+    /**
+     * Loads the history: in full the first time and after renames, then
+     * only the rows written since the newest one shown, which on a weak
+     * signal is the difference between a few bytes and the whole ledger on
+     * every change of points anywhere. The server sends it all again when
+     * rows already shown have changed, such as a cancelled scan.
+     * (full) -> every row; () -> new rows on top
+     */
+    suspend fun load(full: Boolean) = loading.withLock {
+        val held = history.takeUnless { full }
+        val page = admin.history(person.id, held)
+        history = if (held != null && page.revision == held.revision) {
+            page.copy(entries = page.entries + held.entries)
+        } else {
+            page
+        }
+    }
+
     BackHandler(onBack = onBack)
-    ReloadOn(controller, setOf("scores", "participants"), key = person.id) {
-        error = admin.attempt { history = admin.history(person.id) }
+    ReloadOn(controller, setOf("scores", "participants", "schedule", "users"), key = person.id) { changed ->
+        error = admin.attempt { load(full = changed.any { it in ReloadAll }) }
     }
 
     fun save() {
@@ -841,12 +782,12 @@ fun PointsScreen(controller: Controller, person: ParticipantView, canChange: Boo
                 val r = admin.adjustPoints(person.id, requestId, if (adding) n else -n, reason)
                 requestId = newRequestId()
                 done = when {
-                    adding -> "Se sumaron ${r.applied} puntos. Ahora tiene ${r.newTotal}."
-                    r.applied == 0 -> "Ya tenía 0 puntos; no se quitó nada."
-                    r.applied < r.requested -> "Tenía ${r.applied} puntos; se quitaron ${r.applied} y quedó en ${r.newTotal}."
-                    else -> "Se quitaron ${r.applied} puntos. Ahora tiene ${r.newTotal}."
+                    adding -> "+${r.applied} · total ${r.newTotal}"
+                    r.applied == 0 -> "Ya tenía 0"
+                    r.applied < r.requested -> "Solo tenía ${r.applied} · total ${r.newTotal}"
+                    else -> "−${r.applied} · total ${r.newTotal}"
                 }
-                history = admin.history(person.id)
+                load(full = false)
             }
             if (error == null) {
                 message = done
@@ -868,19 +809,15 @@ fun PointsScreen(controller: Controller, person: ParticipantView, canChange: Boo
                 Spacer(Modifier.weight(1f))
                 Text("${history?.total ?: person.total} puntos", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Accent)
             }
-            Text("#${person.number} ${person.firstName} ${person.lastName}", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+            Text(person.label(), fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
             ErrorText(error)
             message?.let { Text(it, color = Ok, fontWeight = FontWeight.SemiBold) }
         }
 
         if (canChange) {
             item {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
+                Panel {
                     Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text("SUMAR O RESTAR PUNTOS", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Muted)
                         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                             SegmentedButton(
                                 selected = adding,
@@ -904,7 +841,7 @@ fun PointsScreen(controller: Controller, person: ParticipantView, canChange: Boo
                         OutlinedTextField(
                             value = reason,
                             onValueChange = { reason = it.take(200) },
-                            label = { Text("Motivo (obligatorio)") },
+                            label = { Text("Motivo") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -912,22 +849,19 @@ fun PointsScreen(controller: Controller, person: ParticipantView, canChange: Boo
                             enabled = !busy && (amount.toIntOrNull() ?: 0) > 0 && reason.isNotBlank(),
                             onClick = ::save,
                             modifier = Modifier.fillMaxWidth(),
-                        ) { Text(if (busy) "Guardando…" else if (adding) "Sumar puntos" else "Restar puntos") }
+                        ) { Text(if (busy) "Guardando…" else "Guardar") }
                     }
                 }
             }
         }
 
-        item { Text("HISTORIAL", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Muted, modifier = Modifier.padding(top = 4.dp)) }
-        items(history?.entries.orEmpty()) { e ->
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+        item { SectionLabel("Historial", Modifier.padding(top = 4.dp)) }
+        items(history?.entries.orEmpty(), key = { it.id }) { e ->
+            Panel {
                 Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            e.activity ?: "Ajuste fuera de actividad",
+                            e.activity ?: "Ajuste",
                             fontWeight = FontWeight.SemiBold,
                             color = if (e.cancelled) Muted else MaterialTheme.colorScheme.onSurface,
                             textDecoration = if (e.cancelled) TextDecoration.LineThrough else null,
@@ -941,7 +875,7 @@ fun PointsScreen(controller: Controller, person: ParticipantView, canChange: Boo
                             fontSize = 12.sp,
                             color = Muted,
                         )
-                        Text("${dateTimeFormat.format(Date(e.atMs))} · ${e.by}", fontSize = 12.sp, color = Muted)
+                        Text("${dateTime(e.atMs)} · ${e.by}", fontSize = 12.sp, color = Muted)
                         e.reason?.let { Text(it, fontSize = 13.sp) }
                     }
                     Column(horizontalAlignment = Alignment.End) {
@@ -961,17 +895,13 @@ fun PointsScreen(controller: Controller, person: ParticipantView, canChange: Boo
             }
         }
         if (history?.entries?.isEmpty() == true) {
-            item { Text("Todavía no tiene puntos.", color = Muted) }
+            item { Text("Sin puntos.", color = Muted) }
         }
     }
 
     cancelling?.let { e ->
-        ReasonDialog(
-            title = "¿Anular este registro?",
-            message = "Se quitarán los ${e.delta} puntos de ${e.activity ?: "la actividad"}. " +
-                "Los puestos de los demás no cambian.",
-            confirm = "Anular",
-            suggestions = CancelReasons,
+        CancelScanDialog(
+            message = "${e.activity ?: "Registro"}: −${e.delta} puntos.",
             onConfirm = { why ->
                 cancelling = null
                 scope.launch {
@@ -980,12 +910,8 @@ fun PointsScreen(controller: Controller, person: ParticipantView, canChange: Boo
                     var done: String? = null
                     error = admin.attempt {
                         val r = admin.cancelScan(e.cancelScan!!, why)
-                        done = if (r.alreadyCancelled) {
-                            "Ese registro ya estaba anulado."
-                        } else {
-                            "Registro anulado: se quitaron ${r.removed} puntos. Ahora tiene ${r.newTotal}."
-                        }
-                        history = admin.history(person.id)
+                        done = if (r.alreadyCancelled) "Ya estaba anulado" else "Anulado: −${r.removed} · total ${r.newTotal}"
+                        load(full = false)
                     }
                     if (error == null) message = done
                     busy = false

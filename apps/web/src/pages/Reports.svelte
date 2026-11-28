@@ -5,7 +5,12 @@
   // every screen; printable for announcing the churches' standings.
   import { download, get } from "../lib/api";
   import { liveLoad } from "../lib/live";
+  import ParticipantList from "../lib/ParticipantList.svelte";
   import type { EventSummary } from "../lib/types";
+
+  /** The printable participant list, when open. */
+  let list = $state<{ withDocuments: boolean } | null>(null);
+  let withDocuments = $state(false);
 
   let summary = $state<EventSummary | null>(null);
   let error = $state("");
@@ -53,11 +58,27 @@
     <div class="row no-print">
       <button class="ghost" onclick={() => window.print()}>Imprimir</button>
       <button class="primary" disabled={busy} onclick={downloadExcel}>
-        {busy ? "Preparando…" : "Descargar Excel del evento"}
+        {busy ? "Preparando…" : "Descargar Excel"}
       </button>
     </div>
   </div>
   {#if error}<p class="error">{error}</p>{/if}
+
+  <div class="panel stack tight no-print">
+    <h2>Listas para imprimir</h2>
+    <p class="muted small">
+      Participantes por iglesia y sexo, con los datos de este momento. Se abre como una hoja carta: imprímala o guárdela
+      como PDF.
+    </p>
+    <div class="row">
+      <label class="check"><input type="checkbox" bind:checked={withDocuments} /> Incluir tipo y número de documento</label>
+      <button class="primary" onclick={() => (list = { withDocuments })}>Ver lista</button>
+    </div>
+  </div>
+
+  {#if list}
+    <ParticipantList withDocuments={list.withDocuments} onclose={() => (list = null)} />
+  {/if}
 
   {#if summary}
     <div class="tiles">
@@ -73,9 +94,6 @@
 
     <div class="panel">
       <h2>Iglesias</h2>
-      <p class="muted small">
-        Suma de los puntos de sus participantes activos. El promedio sirve para comparar iglesias de distinto tamaño.
-      </p>
       <div class="scroll">
         <table>
           <thead>
@@ -98,29 +116,17 @@
           </tbody>
         </table>
       </div>
-      {#if summary.churches.length === 0}<p class="muted">Todavía no hay participantes.</p>{/if}
-    </div>
-
-    <div class="panel no-print">
-      <h2>Qué trae el Excel</h2>
-      <ul class="sheets">
-        <li><strong>Clasificación</strong>: puesto, número, nombre completo, iglesia, edad y puntos de cada participante.</li>
-        <li><strong>Iglesias</strong>: esta misma tabla.</li>
-        <li><strong>Actividades</strong>: cada actividad con su etapa, tipo, estado, horas de inicio y fin, y puntos entregados.</li>
-        <li><strong>Resultados</strong>: los puntos y el puesto de cada participante en cada actividad.</li>
-        <li><strong>Movimientos</strong>: cada cambio de puntos, con quién lo hizo y por qué.</li>
-      </ul>
-      <p class="muted small">Las horas están en la hora de Colombia. Cada hoja tiene filtros en los títulos.</p>
+      {#if summary.churches.length === 0}<p class="muted">Sin participantes.</p>{/if}
     </div>
   {/if}
 </section>
 
 <style>
+  .tight { gap: 8px; }
   .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
   .tile { display: flex; flex-direction: column; gap: 2px; }
   .n { font-size: 26px; font-weight: 700; color: var(--accent); font-variant-numeric: tabular-nums; }
   tr.leader td { background: rgb(245 197 66 / 0.08); }
-  .sheets { margin: 8px 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
   @media print {
     .n { color: black; }
     tr.leader td { background: none; }

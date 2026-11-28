@@ -12,6 +12,7 @@ mod input;
 mod leaderboard;
 mod participants;
 mod points;
+mod registrations;
 mod reports;
 mod roster;
 mod scans;
@@ -35,6 +36,8 @@ const IMPORT_LIMIT: usize = 10 * 1024 * 1024;
 
 /// Lists API routes.
 /// () -> Router with /health and /v1/...
+// One line per endpoint: the whole surface in one place.
+#[allow(clippy::too_many_lines)]
 pub fn router() -> Router<AppState> {
     let v1 = Router::new()
         .route("/auth/login", post(auth::login))
@@ -58,12 +61,66 @@ pub fn router() -> Router<AppState> {
             post(import::import).layer(DefaultBodyLimit::max(IMPORT_LIMIT)),
         )
         .route("/participants/{id}", post(participants::update))
+        .route("/participants/{id}/delete", post(participants::delete))
         .route("/participants/{id}/tag", get(participants::tag))
         .route("/participants/{id}/history", get(points::history))
         .route("/participants/{id}/points", post(points::adjust))
         .route(
             "/participants/by-number/{number}/tag",
             get(participants::tag_by_number),
+        )
+        .route("/registrations", get(registrations::book))
+        .route(
+            "/registrations/import",
+            post(registrations::import).layer(DefaultBodyLimit::max(IMPORT_LIMIT)),
+        )
+        .route("/registrations/forms", post(registrations::create_form))
+        .route(
+            "/registrations/forms/{id}",
+            post(registrations::update_form),
+        )
+        .route(
+            "/registrations/forms/{id}/delete",
+            post(registrations::delete_form),
+        )
+        .route("/registrations/permits", post(registrations::create_permit))
+        .route(
+            "/registrations/permits/{id}",
+            post(registrations::update_permit),
+        )
+        .route(
+            "/registrations/permits/{id}/delete",
+            post(registrations::delete_permit),
+        )
+        .route(
+            "/registrations/withdrawn",
+            post(registrations::create_withdrawn),
+        )
+        .route(
+            "/registrations/withdrawn/{id}",
+            post(registrations::update_withdrawn),
+        )
+        .route(
+            "/registrations/withdrawn/{id}/delete",
+            post(registrations::delete_withdrawn),
+        )
+        .route("/registrations/staff", post(registrations::create_staff))
+        .route(
+            "/registrations/staff/{id}",
+            post(registrations::update_staff),
+        )
+        .route(
+            "/registrations/staff/{id}/delete",
+            post(registrations::delete_staff),
+        )
+        .route("/registrations/sizes", post(registrations::create_sizes))
+        .route(
+            "/registrations/sizes/{id}",
+            post(registrations::update_sizes),
+        )
+        .route(
+            "/registrations/sizes/{id}/delete",
+            post(registrations::delete_sizes),
         )
         .route("/churches", get(churches::list).post(churches::create))
         .route("/churches/{id}", post(churches::update))

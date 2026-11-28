@@ -54,8 +54,9 @@ cargo clippy --manifest-path crates/server/Cargo.toml --all-targets -- -D warnin
 
 ## The database
 
-The schema and every point rule are in `migrations/0001_schema.sql`. The
-server applies migrations when it starts.
+The schema and every point rule are in `migrations/`: `0001_schema.sql` has
+most of them, and each later file changes them in order. The server applies
+migrations when it starts.
 
 `crates/server/tests/db_functions.rs` tests the rules against a real
 PostgreSQL. Each test ends by calling `check_invariants()`, which returns
@@ -104,9 +105,18 @@ path, and a new section of the API needs a line there.
 The rule for every screen, on every platform: it listens to the topic of
 **everything it shows**, not just its main subject. A participant list shows
 point totals, so it needs `scores` as well as `participants`. Web pages
-subscribe with `onChange` (`apps/web/src/lib/live.ts`), phone admin screens
-with `ReloadOn` (`ui/Admin.kt`), and the phone's own loops in
+subscribe with `onChange` or `liveLoad` (`apps/web/src/lib/live.ts`), phone
+admin screens with `ReloadOn` (`ui/Parts.kt`), and the phone's own loops in
 `Controller.onChanged`.
+
+Each reload is told which topics changed since the last one (`all` the
+first time and after a reconnection), so a screen can fetch less. A
+participant's points history, open while every scan anywhere sends
+`scores`, fetches only the rows newer than its newest
+(`/v1/participants/{id}/history?after=…&revision=…`), and everything again
+after `schedule` or `users`, whose names its rows show. The server answers
+in full by itself when rows already sent have changed: a cancelled scan or
+a wiped activity moves the `revision` (migration 0009).
 
 ## Admin panel and desktop app
 
@@ -168,6 +178,12 @@ cd apps/android
 Gradle compiles `crates/ffi` with `cargo-ndk`, then generates the Kotlin
 bindings from the compiled library. Debug builds target `arm64-v8a` only;
 release builds all three ABIs.
+
+While the app is off screen it locks and stops everything that only keeps
+the screen current: the activity check, the name list, the team board and
+the change stream. The queue of scans keeps going out, since a scan that
+arrives after its ranking froze gets the default points. Everything is
+checked again the moment the app comes back.
 
 To prepare shirts, log in on the phone as someone with the "Registrar
 participantes" permission and use "Grabar chip de camiseta" in "Personas".
@@ -237,25 +253,29 @@ deploy/README.md.
 
 ## What is verified
 
-- Core and phone layer: 49 tests, including a 50-byte budget for one scan,
-  chip tamper detection, outbox durability, the offline name list and the
-  phone's admin-screen codecs.
+- Core and phone layer: 52 tests, including a 50-byte budget for one scan,
+  chip tamper detection, outbox durability, the offline name list, the
+  phone's admin-screen codecs and its server clock.
 - Database rules: 27 tests against PostgreSQL 18, including late-scan
   re-ranking, the ranking freeze, concurrent retries, ten phones at once,
   wiping an activity's points (`migrations/0003_wipe_activity.sql`), and
   shirt numbers typed on the phone, kept apart as `typed` for the audit, and
   a change by hand sent twice at once counting once.
-- API: 28 tests over HTTP covering login, permissions, participants and
-  import from CSV and Excel, the schedule, deleting and resetting contests,
-  live control, scanning, team results, the name list, the public
-  leaderboard, change notices reaching every open stream, points by hand,
-  cancelling a scan, logging out a lost phone, the audit history, and the
-  event summary and its Excel export, opened back with calamine, and the
-  whole event run through the restricted database role of the server.
+- API: 31 tests over HTTP covering login, permissions, participants and
+  import from CSV and Excel (numbers given and left blank, churches in any
+  case), the schedule, deleting and resetting contests, live control,
+  scanning (a batch recorded in order in one statement), team results, the
+  name list, the public leaderboard, change notices reaching every open
+  stream, points by hand, cancelling a scan, a participant's history loaded
+  in full and then only what is new, logging out a lost phone, the audit
+  history, and the event summary and its Excel export, opened back with
+  calamine, and the whole event run through the restricted database role of
+  the server.
 - Admin panel: type-checked, and its codec proven against Rust with 14 tests.
 - The server binary, run for real: login, CORS, Brotli compression and the
   protocol guard answer correctly over HTTP.
 - Everything is clippy-clean and formatted; the APK builds.
 
-Not yet exercised: the app on a phone, reading or writing real NFC tags, the
-camera QR path, and the admin panel clicked through in a browser.
+The app has run on a real phone (Android 15) since 2026-10-14. Not yet
+exercised: reading or writing real NFC tags, the camera QR path, and the
+admin panel clicked through in a browser.

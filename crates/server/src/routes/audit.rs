@@ -47,6 +47,8 @@ pub async fn log(
                 l.detail->>'file' AS file,
                 l.detail->>'device' AS device,
                 l.detail->>'reason' AS reason,
+                l.detail->>'sheet' AS sheet,
+                l.detail->>'moved' AS moved,
                 (l.detail->>'rows')::INT AS rows,
                 (l.detail->>'points')::INT AS points,
                 (l.detail->>'participants')::INT AS people,
@@ -103,7 +105,6 @@ pub async fn points(
     rows.iter()
         .map(|r| {
             Ok(PointFeedEntry {
-                id: r.get("id"),
                 participant_id: r.get("participant_id"),
                 participant: r.get("participant"),
                 entry: ledger_entry(r)?,
@@ -121,8 +122,9 @@ fn describe(r: &PgRow) -> String {
     let gone = || "(ya no existe)".to_owned();
     let quoted = |key: &str| text(key).map_or_else(gone, |s| format!("«{s}»"));
     let entity: String = r.get("entity");
+    let action: String = r.get("action");
 
-    match r.get::<String, _>("action").as_str() {
+    match action.as_str() {
         "create_participant" => format!(
             "Registró al participante {}",
             text("participant").unwrap_or_else(gone)
@@ -136,6 +138,30 @@ fn describe(r: &PgRow) -> String {
             number("rows"),
             text("file").unwrap_or_default()
         ),
+        "import_registrations" => format!(
+            "Cargó las inscripciones ({} formularios) desde «{}»",
+            number("rows"),
+            text("file").unwrap_or_default()
+        ),
+        "save_registration_row" | "delete_registration_row" => {
+            let list = match text("sheet").as_deref() {
+                Some("form") => "un formulario de inscripción",
+                Some("permit") => "un permiso de acudiente",
+                Some("withdrawn") => "un nombre de la lista de retirados",
+                Some("staff") => "un nombre de la lista de staff",
+                Some("sizes") => "una respuesta de tallas",
+                _ => "una fila de inscripciones",
+            };
+            let verb = if action == "save_registration_row" {
+                "Guardó"
+            } else {
+                "Eliminó"
+            };
+            match text("name").filter(|n| !n.is_empty()) {
+                Some(name) => format!("{verb} {list}: {name}"),
+                None => format!("{verb} {list}"),
+            }
+        }
         "create_user" => format!(
             "Creó el usuario {}",
             text("target_user").unwrap_or_else(gone)
@@ -167,6 +193,13 @@ fn describe(r: &PgRow) -> String {
         "delete" => match entity.as_str() {
             "stage" => format!("Eliminó la etapa {}", quoted("name")),
             "contest" => format!("Eliminó el concurso {}", quoted("name")),
+            "participant" => match text("moved") {
+                Some(moved) => format!(
+                    "Eliminó al participante {}; {moved} tomó su número",
+                    quoted("name")
+                ),
+                None => format!("Eliminó al participante {}", quoted("name")),
+            },
             other => format!("Eliminó {other} {}", quoted("name")),
         },
         "cancel_scan" => format!(

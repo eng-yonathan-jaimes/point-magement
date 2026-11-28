@@ -3,12 +3,13 @@
 //! [decision 20]. The rules are `adjust_points_once` (0006) and
 //! `cancel_scan` (0001); these handlers check permissions and inputs.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use pm_core::ids::{from_hex16, to_uuid_text};
 use pm_core::wire::{
     CancelScanRequest, CancelScanResponse, CancelStatus, EntrySource, Permission, PointEntry,
     PointHistory, PointsAdjusted, PointsAdjustment,
 };
+use serde::Deserialize;
 use sqlx::Row;
 use sqlx::postgres::PgRow;
 
@@ -24,24 +25,53 @@ const MAX_REASON: usize = 200;
 /// Rows of history returned, newest first.
 const HISTORY_ROWS: i64 = 500;
 
-/// Lists a participant's points ledger.
-/// GET /v1/participants/17/history -> PointHistory { total: 35, entries: [..] }
+#[derive(Debug, Deserialize)]
+pub struct HistoryQuery {
+    /// The newest row the client already holds.
+    after: Option<i64>,
+    /// The `revision` that came with those rows.
+    revision: Option<i64>,
+}
+
+/// Lists a participant's points ledger: in full, or, given the newest row
+/// already held and its revision, only the rows written since. An open
+/// history reloads on every change of points anywhere, so that is usually
+/// nothing at all instead of hundreds of rows.
+///
+/// "Since" can go by id because one person's rows are written under the
+/// lock on their total (`_apply_points`), so they commit in id order: no
+/// row with a smaller id can appear after a larger one was read. Rows that
+/// were already sent change only with a new revision (migration 0009), and
+/// then the whole history comes again.
+/// GET /v1/participants/17/history -> PointHistory { total: 35, entries: [..], revision: 4 }
+/// GET /v1/participants/17/history?after=912&revision=4 -> only rows after 912
 pub async fn history(
     State(state): State<AppState>,
     _user: AuthUser,
     Path(id): Path<i32>,
+    Query(q): Query<HistoryQuery>,
 ) -> ApiResult<Msgpack<PointHistory>> {
-    let total: i32 =
-        sqlx::query_scalar("SELECT total FROM participant_score WHERE participant_id = $1")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or(ApiError::NotFound)?;
+    // The revision is read before the rows: a change committing in between
+    // then makes the client's next call a full one, never leaves it stale.
+    let row = sqlx::query(
+        "SELECT ledger_revision() AS revision, total
+           FROM participant_score WHERE participant_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let revision: i64 = row.get("revision");
 
+    let after = q
+        .after
+        .filter(|_| q.revision == Some(revision))
+        .unwrap_or(0);
     let entries = sqlx::query(ledger_query!(
-        " WHERE x.participant_id = $1 ORDER BY x.id DESC LIMIT $2"
+        " WHERE x.participant_id = $1 AND x.id > $2 ORDER BY x.id DESC LIMIT $3"
     ))
     .bind(id)
+    .bind(after)
     .bind(HISTORY_ROWS)
     .fetch_all(&state.db)
     .await?
@@ -49,7 +79,11 @@ pub async fn history(
     .map(ledger_entry)
     .collect::<ApiResult<Vec<_>>>()?;
 
-    Ok(Msgpack(PointHistory { total, entries }))
+    Ok(Msgpack(PointHistory {
+        total: row.get("total"),
+        entries,
+        revision,
+    }))
 }
 
 /// The ledger's columns and joins, followed by `$tail` (its WHERE and ORDER
@@ -91,6 +125,7 @@ pub(crate) use ledger_query;
 /// row { delta: -5, source: "manual", .. } -> `PointEntry` { delta: -5, .. }
 pub fn ledger_entry(r: &PgRow) -> ApiResult<PointEntry> {
     Ok(PointEntry {
+        id: r.get("id"),
         at_ms: r.get("at_ms"),
         delta: r.get("delta"),
         requested: r.get("requested"),

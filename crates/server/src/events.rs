@@ -40,6 +40,8 @@ pub enum Topic {
     Participants,
     Churches,
     Users,
+    /// The sign-up workbook loaded by an admin.
+    Registrations,
 }
 
 impl Topic {
@@ -55,6 +57,7 @@ impl Topic {
             Self::Participants => "participants",
             Self::Churches => "churches",
             Self::Users => "users",
+            Self::Registrations => "registrations",
         }
     }
 
@@ -63,7 +66,9 @@ impl Topic {
     /// "/v1/participants/17/points" -> [Scores]
     #[must_use]
     pub fn for_path(path: &str) -> &'static [Self] {
-        use Topic::{Activity, Churches, Participants, Schedule, Scores, Teams, Users};
+        use Topic::{
+            Activity, Churches, Participants, Registrations, Schedule, Scores, Teams, Users,
+        };
         let Some(rest) = path.strip_prefix("/v1/") else {
             return &[];
         };
@@ -86,6 +91,7 @@ impl Topic {
             ["stages" | "contests", ..] => &[Schedule, Activity, Teams, Scores],
             ["users", ..] => &[Users, Teams],
             ["sessions", ..] => &[Users],
+            ["registrations", ..] => &[Registrations],
             _ => &[],
         }
     }

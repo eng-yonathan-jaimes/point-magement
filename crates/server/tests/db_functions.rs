@@ -237,7 +237,7 @@ async fn assert_invariants(pool: &PgPool) {
 
 #[sqlx::test(migrator = "MIGRATIONS")]
 async fn teams_follow_each_stage_rule(pool: PgPool) {
-    let w = world(&pool, 45).await;
+    let w = world(&pool, 50).await;
 
     let blocks: Vec<String> =
         sqlx::query_scalar("SELECT name FROM team WHERE stage_id = $1 ORDER BY team_key")
@@ -245,7 +245,32 @@ async fn teams_follow_each_stage_rule(pool: PgPool) {
             .fetch_all(&pool)
             .await
             .unwrap();
-    assert_eq!(blocks, vec!["1–20", "21–40", "41–60"]);
+    assert_eq!(blocks, vec!["1–20", "21–40", "41–50"]);
+
+    // 50 numbers leave 10 past 40: a block of their own. With only 45, the
+    // 5 past 40 join 21–40, as the carnets print it.
+    let key = |n: i32| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT team_key_for($1, 'blocks', 20)")
+                .bind(n)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(key(41).await, "B2", "10 left over form their own block");
+    sqlx::query("DELETE FROM participant_score WHERE participant_id IN (SELECT id FROM participant WHERE participant_number > 45)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM participant WHERE participant_number > 45")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(key(41).await, "B1", "5 left over join the block before");
+    assert_eq!(key(45).await, "B1");
+    assert_eq!(key(40).await, "B1");
 
     for (mode, expected) in [("last_digit", 10_i64), ("even_odd", 2)] {
         let stage: i32 = sqlx::query_scalar(
@@ -285,7 +310,9 @@ async fn a_participant_registered_late_gets_a_block_team(pool: PgPool) {
     .await
     .unwrap();
 
-    let t = team(&pool, w.stage, "B3").await;
+    // One number past 60 is too few for a block of its own: it joins the
+    // last one, which now reaches it, as the carnets would print it.
+    let t = team(&pool, w.stage, "B2").await;
     let members: Vec<i32> =
         sqlx::query_scalar("SELECT participant_number FROM v_team_member WHERE team_id = $1")
             .bind(t)
@@ -293,6 +320,12 @@ async fn a_participant_registered_late_gets_a_block_team(pool: PgPool) {
             .await
             .unwrap();
     assert_eq!(members, vec![61]);
+    let name: String = sqlx::query_scalar("SELECT name FROM team WHERE id = $1")
+        .bind(t)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(name, "41–61");
 }
 
 // -------------------------------------------------------- ranked scanning
@@ -616,7 +649,7 @@ async fn a_tap_time_in_the_future_is_bounded_not_rejected(pool: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATIONS")]
 async fn a_team_result_credits_every_member_the_full_amount(pool: PgPool) {
-    let w = world(&pool, 45).await;
+    let w = world(&pool, 50).await;
     let a = activity(&pool, w.contest, "manual", &[50, 40]).await;
     running_since(&pool, a, 60.0).await;
 
@@ -635,7 +668,7 @@ async fn a_team_result_credits_every_member_the_full_amount(pool: PgPool) {
     assert_eq!(total(&pool, 21).await, 50);
     assert_eq!(total(&pool, 40).await, 50);
     assert_eq!(total(&pool, 1).await, 40);
-    assert_eq!(total(&pool, 41).await, 0, "41–60 has no result yet");
+    assert_eq!(total(&pool, 41).await, 0, "41–50 has no result yet");
 
     let rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM point_audit WHERE team_award_id IS NOT NULL")
@@ -1063,7 +1096,7 @@ async fn ten_phones_at_once_keep_every_rule(pool: PgPool) {
 
 #[sqlx::test(migrator = "MIGRATIONS")]
 async fn wiping_an_activity_replays_what_remains_as_if_it_never_ran(pool: PgPool) {
-    let w = world(&pool, 45).await;
+    let w = world(&pool, 50).await;
     let pid: i32 = sqlx::query_scalar("SELECT id FROM participant WHERE participant_number = 1")
         .fetch_one(&pool)
         .await

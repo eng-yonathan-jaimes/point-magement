@@ -289,6 +289,8 @@ impl From<EntrySource> for EntrySourceView {
 /// One row of a participant's points ledger.
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct PointEntryView {
+    /// Newer rows have larger ids; pass the newest one held as `after`.
+    pub id: i64,
     pub at_ms: i64,
     /// Positive when added, negative when removed.
     pub delta: i32,
@@ -309,6 +311,8 @@ pub struct PointEntryView {
 pub struct PointHistoryView {
     pub total: i32,
     pub entries: Vec<PointEntryView>,
+    /// Pass back with `after`: while it is unchanged, only newer rows come.
+    pub revision: i64,
 }
 
 /// Decodes a points ledger.
@@ -318,10 +322,12 @@ pub fn decode_point_history(body: Vec<u8>) -> Result<PointHistoryView, FfiError>
     let h: PointHistory = wire::decode("PointHistory", &body)?;
     Ok(PointHistoryView {
         total: h.total,
+        revision: h.revision,
         entries: h
             .entries
             .into_iter()
             .map(|e| PointEntryView {
+                id: e.id,
                 at_ms: e.at_ms,
                 delta: e.delta,
                 requested: e.requested,
@@ -420,7 +426,33 @@ pub fn decode_cancel_scan(body: Vec<u8>) -> Result<CancelResultView, FfiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_core::wire::{ContestView, StageView};
+    use pm_core::wire::{ContestView, PointEntry, StageView};
+
+    #[test]
+    fn a_history_keeps_its_row_ids_and_revision() {
+        let history = PointHistory {
+            total: 15,
+            entries: vec![
+                PointEntry {
+                    id: 9,
+                    delta: 5,
+                    ..PointEntry::default()
+                },
+                PointEntry {
+                    id: 4,
+                    delta: 10,
+                    ..PointEntry::default()
+                },
+            ],
+            revision: 3,
+        };
+        let view = decode_point_history(wire::encode("h", &history).unwrap()).unwrap();
+        assert_eq!(
+            view.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![9, 4]
+        );
+        assert_eq!((view.total, view.revision), (15, 3));
+    }
 
     #[test]
     fn the_program_keeps_stage_and_running_order() {

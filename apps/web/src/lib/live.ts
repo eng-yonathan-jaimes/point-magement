@@ -10,7 +10,16 @@ import { onMount } from "svelte";
 import { API_URL, baseHeaders, getToken } from "./api";
 
 /** Mirrors `Topic` in crates/server/src/events.rs. */
-export const TOPICS = ["activity", "schedule", "teams", "scores", "participants", "churches", "users"] as const;
+export const TOPICS = [
+  "activity",
+  "schedule",
+  "teams",
+  "scores",
+  "participants",
+  "churches",
+  "users",
+  "registrations",
+] as const;
 export type Topic = (typeof TOPICS)[number];
 
 /** A burst of notices, such as ten phones scanning at once, causes one reload. */
@@ -22,9 +31,14 @@ const RETRY_MAX_MS = 15_000;
  * reloads every screen, so nothing is left stale. */
 const SILENT_MS = 60_000;
 
+/** What changed since a screen's last reload: topic names, or "all". */
+export type Changed = ReadonlySet<string>;
+
 interface Listener {
   topics: Set<Topic>;
-  reload: () => unknown;
+  reload: (changed: Changed) => unknown;
+  /** Announced since the last reload began, handed to the next one. */
+  changed: Set<string>;
   timer?: ReturnType<typeof setTimeout>;
   /** A reload is running; another notice waits for it. */
   running?: boolean;
@@ -38,10 +52,10 @@ let streamToken: string | null = null;
 
 /**
  * Subscribes to changes.
- * (["churches"], reload) -> reload runs on "churches"
+ * (["churches"], reload) -> reload({"churches"}) runs on "churches"
  */
-export function onChange(topics: Topic[], reload: () => unknown): () => void {
-  const listener: Listener = { topics: new Set(topics), reload };
+export function onChange(topics: Topic[], reload: (changed: Changed) => unknown): () => void {
+  const listener: Listener = { topics: new Set(topics), reload, changed: new Set() };
   listeners.add(listener);
   if (!abort || streamToken !== getToken()) start();
   return () => {
@@ -58,6 +72,7 @@ export function onChange(topics: Topic[], reload: () => unknown): () => void {
 function notify(topic: string): void {
   for (const l of listeners) {
     if (topic !== "all" && !l.topics.has(topic as Topic)) continue;
+    l.changed.add(topic);
     if (l.timer !== undefined) continue;
     schedule(l);
   }
@@ -75,8 +90,10 @@ function schedule(l: Listener): void {
       return;
     }
     l.running = true;
+    const changed = l.changed;
+    l.changed = new Set();
     void Promise.resolve()
-      .then(l.reload)
+      .then(() => l.reload(changed))
       .catch(() => {})
       .finally(() => {
         l.running = false;
@@ -197,9 +214,10 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 /**
  * Loads now and again on every change to `topics`, while the calling
  * component is on screen. Call it while the component is being created.
- * (["churches"], load) -> load() now, and on each "churches"
+ * `load` gets what changed since it last ran; nothing the first time.
+ * (["churches"], load) -> load() now, and load({"churches"}) on each "churches"
  */
-export function liveLoad(topics: readonly Topic[], load: () => unknown): void {
+export function liveLoad(topics: readonly Topic[], load: (changed?: Changed) => unknown): void {
   onMount(() => {
     void load();
     return onChange([...topics], load);

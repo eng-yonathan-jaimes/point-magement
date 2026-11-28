@@ -41,13 +41,20 @@ class PointApplication : Application() {
         )
 
         // Every time the app leaves the screen it locks, so a participant
-        // who picks up a staff phone cannot score themselves.
+        // who picks up a staff phone cannot score themselves, and it stops
+        // checking the server for what only the screen needs.
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             /**
-             * Locks on background.
-             * app leaves screen -> controller.lock()
+             * Resumes on screen.
+             * app comes back -> controller.onShown()
              */
-            override fun onStop(owner: LifecycleOwner) = controller.lock()
+            override fun onStart(owner: LifecycleOwner) = controller.onShown()
+
+            /**
+             * Locks on background.
+             * app leaves screen -> controller.onHidden()
+             */
+            override fun onStop(owner: LifecycleOwner) = controller.onHidden()
         })
     }
 

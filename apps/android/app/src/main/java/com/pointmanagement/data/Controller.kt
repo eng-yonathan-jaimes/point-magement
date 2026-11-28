@@ -3,6 +3,7 @@ package com.pointmanagement.data
 import android.nfc.Tag
 import android.os.Build
 import android.os.SystemClock
+import android.util.Base64
 import com.pointmanagement.nfc.Tags
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -74,7 +75,7 @@ data class WriteChip(
     val number: Int? = null,
     val name: String? = null,
     val payload: ByteArray? = null,
-    val status: String = "Escriba el número del participante",
+    val status: String = "Lea el QR del carnet o escriba el número",
     val busy: Boolean = false,
     val done: Boolean = false,
 )
@@ -144,7 +145,15 @@ class Controller(
     }
 
     private var activityEtag: String? = null
-    private var loops: Job? = null
+
+    /** The app is on screen; see [onShown] and [onHidden]. */
+    private var shown = false
+
+    /** Sends the queue. Runs while anyone is logged in, on screen or not. */
+    private var sender: Job? = null
+
+    /** Keeps the screen current: the activity, names, team board, change notices. */
+    private var watchers: Job? = null
 
     init {
         store.load()?.let { saved ->
@@ -165,9 +174,11 @@ class Controller(
         busy(true)
         try {
             val body = encodeLogin(username.trim(), password, Build.MODEL ?: "Android")
-            val reply = api.post("/v1/auth/login", body)
-            val login = decodeLogin(reply.body)
-            scanner.observeClock(reply.sentAtMs, login.serverTimeMs, reply.receivedAtMs)
+            val login = api.exchange("/v1/auth/login", body) { reply ->
+                decodeLogin(reply.body).also {
+                    scanner.observeClock(reply.sentAtMs, it.serverTimeMs, reply.receivedAtMs)
+                }
+            }
             api.token = login.token
             store.save(login.token, login.me)
             _state.update {
@@ -191,7 +202,7 @@ class Controller(
         val me = state.value.me ?: return@launch
         val hash = me.accessCodeHash
         if (hash == null) {
-            say("Aún no tiene código de acceso. Inicie sesión con su contraseña.", error = true)
+            say("Sin código de acceso. Use su contraseña.", error = true)
             forget()
             return@launch
         }
@@ -246,10 +257,10 @@ class Controller(
     fun logout() = scope.launch {
         val pending = state.value.pending
         if (pending > 0) {
-            say("Hay $pending registros sin enviar. Espere a que se envíen antes de salir.", error = true)
+            say("$pending registros sin enviar. Espere para salir.", error = true)
             return@launch
         }
-        runCatching { api.post("/v1/auth/logout", null) }
+        runCatching { api.post("/v1/auth/logout", null) {} }
         forget()
         io { scanner.clearRoster() }
     }
@@ -261,8 +272,10 @@ class Controller(
     private fun forget() {
         store.clear()
         api.token = null
-        loops?.cancel()
-        loops = null
+        sender?.cancel()
+        sender = null
+        watchers?.cancel()
+        watchers = null
         // The reset below drops the activity on screen, so the tag naming it
         // must go too, or the next login is told "not modified" forever.
         activityEtag = null
@@ -275,7 +288,7 @@ class Controller(
      */
     private suspend fun refreshMe() {
         try {
-            val me = decodeMe(api.get("/v1/auth/me").body)
+            val me = api.get("/v1/auth/me", ::decodeMe)
             api.token?.let { store.save(it, me) }
             _state.update { it.copy(me = me) }
         } catch (e: ApiException) {
@@ -303,7 +316,7 @@ class Controller(
                 return@launch
             }
             val code = try {
-                scanner.readChip(payload)
+                io { scanner.readChip(payload) }
             } catch (e: FfiException) {
                 reject(CardStatus.BAD_TAG, "Chip no válido")
                 return@launch
@@ -318,7 +331,7 @@ class Controller(
      */
     fun onQr(text: String) = scope.launch {
         val code = try {
-            scanner.readQr(text)
+            io { scanner.readQr(text) }
         } catch (e: FfiException) {
             reject(CardStatus.BAD_TAG, "Código QR no válido")
             return@launch
@@ -334,7 +347,7 @@ class Controller(
         val s = state.value
         if (s.phase != Phase.READY) return
         if (s.activity?.screen == ActivityScreen.TEAM) {
-            say("Ahora se registran resultados por equipo, no escaneos", error = true)
+            say("Esta actividad es por equipos", error = true)
             sounds.error()
             return
         }
@@ -424,13 +437,13 @@ class Controller(
         try {
             for (attempt in 1..AWARD_ATTEMPTS) {
                 try {
-                    val result = decodeTeamAward(api.post("/v1/team-awards", body).body)
+                    val result = api.post("/v1/team-awards", body, ::decodeTeamAward)
                     say(awardText(result.outcome), error = !result.outcome.saved())
                     refreshBoard()
                     return@launch
                 } catch (e: IOException) {
                     if (attempt == AWARD_ATTEMPTS) {
-                        say("Sin conexión. Intente de nuevo; no se guardará dos veces.", error = true)
+                        say("Sin conexión. Intente de nuevo.", error = true)
                     } else {
                         delay(1_500)
                     }
@@ -451,16 +464,16 @@ class Controller(
 
     /**
      * Words award outcome.
-     * ALREADY_AWARDED -> "Este equipo ya tiene resultado"
+     * ALREADY_AWARDED -> "Ya tiene resultado"
      */
     private fun awardText(outcome: AwardOutcome) = when (outcome) {
         AwardOutcome.OK, AwardOutcome.ALREADY_PROCESSED -> "Resultado guardado"
-        AwardOutcome.ALREADY_AWARDED -> "Este equipo ya tiene resultado"
-        AwardOutcome.NOT_TEAM_ACTIVITY -> "Esta actividad no es por equipos"
-        AwardOutcome.NOT_RUNNING -> "La actividad ya no está en curso"
-        AwardOutcome.WRONG_STAGE -> "Ese equipo no pertenece a esta etapa"
-        AwardOutcome.NOT_ASSIGNED -> "Ese equipo no le fue asignado"
-        AwardOutcome.NO_POINTS_FOR_POSITION -> "No hay puntos definidos para ese puesto"
+        AwardOutcome.ALREADY_AWARDED -> "Ya tiene resultado"
+        AwardOutcome.NOT_TEAM_ACTIVITY -> "No es por equipos"
+        AwardOutcome.NOT_RUNNING -> "Ya no está en curso"
+        AwardOutcome.WRONG_STAGE -> "Equipo de otra etapa"
+        AwardOutcome.NOT_ASSIGNED -> "Equipo no asignado"
+        AwardOutcome.NO_POINTS_FOR_POSITION -> "Puesto sin puntos"
     }
 
     /**
@@ -469,7 +482,7 @@ class Controller(
      */
     private suspend fun refreshBoard() {
         try {
-            val board = decodeTeamBoard(api.get("/v1/teams/board").body)
+            val board = api.get("/v1/teams/board", ::decodeTeamBoard)
             _state.update { it.copy(board = board, online = true) }
         } catch (e: ApiException) {
             handle(e)
@@ -493,13 +506,21 @@ class Controller(
     fun closeWriteChip() = _state.update { it.copy(writeChip = null) }
 
     /**
+     * Drops the loaded card, so another can be read.
+     * WriteChip(#3, payload) -> WriteChip()
+     */
+    fun resetWriteChip() = _state.update { s ->
+        if (s.writeChip?.busy == true) s else s.copy(writeChip = WriteChip())
+    }
+
+    /**
      * Loads chip payload.
      * 17 -> WriteChip(name = "Ana", payload = [46 bytes])
      */
     fun loadTag(number: Int) = scope.launch {
         _state.update { it.copy(writeChip = WriteChip(number = number, status = "Buscando…", busy = true)) }
         try {
-            val tag = decodeTag(api.get("/v1/participants/by-number/$number/tag").body)
+            val tag = api.get("/v1/participants/by-number/$number/tag", ::decodeTag)
             _state.update {
                 it.copy(
                     writeChip = WriteChip(
@@ -511,10 +532,57 @@ class Controller(
                 )
             }
         } catch (e: ApiException) {
-            val text = if (e.code == 404) "No existe el participante #$number" else (e.message ?: "Error")
+            val text = if (e.code == 404) "#$number no existe" else (e.message ?: "Error")
             _state.update { it.copy(writeChip = WriteChip(status = text)) }
         } catch (_: IOException) {
             _state.update { it.copy(writeChip = WriteChip(status = "Sin conexión con el servidor")) }
+        }
+    }
+
+    /**
+     * Loads the chip payload from an ID card's QR code. The QR text is the
+     * same sealed payload a chip holds (crates/core/src/chip.rs), so it is
+     * checked with this phone's key and written as is, with no server call.
+     * Only a code on the cached name list is accepted, so a card from an
+     * older import cannot reach a shirt.
+     * "UAHG..." of #17 -> WriteChip(17, "Ana", payload = [46 bytes])
+     */
+    fun loadTagFromQr(text: String) = scope.launch {
+        val current = state.value.writeChip ?: return@launch
+        // A loaded card holds until its chip is written or the person
+        // presses "Leer otro carnet": a camera that wanders onto the next
+        // card on the sheet must never swap whose code goes on the chip.
+        if (current.busy || (current.payload != null && !current.done)) return@launch
+        val code = try {
+            io { scanner.readQr(text) }
+        } catch (e: FfiException) {
+            sounds.error()
+            _state.update { it.copy(writeChip = WriteChip(status = "QR no válido para este sistema")) }
+            return@launch
+        }
+        val known = io { scanner.who(code) }
+        if (known == null) {
+            sounds.error()
+            _state.update {
+                it.copy(writeChip = WriteChip(status = "Este QR no está en la lista de participantes"))
+            }
+            return@launch
+        }
+        val payload = Base64.decode(text.trim(), Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+        // The card just written is still in front of the camera.
+        if (current.payload?.contentEquals(payload) == true) return@launch
+        sounds.read()
+        _state.update { s ->
+            // Something else changed the screen while the code was checked.
+            if (s.writeChip != current) return@update s
+            s.copy(
+                writeChip = WriteChip(
+                    number = known.number,
+                    name = known.name,
+                    payload = payload,
+                    status = "Acerque el chip de #${known.number} ${known.name}",
+                ),
+            )
         }
     }
 
@@ -538,7 +606,7 @@ class Controller(
         val next = result.fold(
             onSuccess = {
                 sounds.read()
-                chip.copy(status = "Chip grabado para #${chip.number} ${chip.name}", busy = false, done = true)
+                chip.copy(status = "Grabado: #${chip.number} ${chip.name}", busy = false, done = true)
             },
             onFailure = {
                 sounds.error()
@@ -551,19 +619,51 @@ class Controller(
     // ------------------------------------------------------------ background
 
     /**
-     * Starts background loops.
+     * The app came on screen: bring it up to date and keep it so.
+     * hidden for 10 min -> activity, names and team board checked at once
+     */
+    fun onShown() {
+        shown = true
+        startLoops()
+    }
+
+    /**
+     * The app left the screen. It locks, and stops everything that only
+     * keeps the screen current, which off screen would wake the phone every
+     * few seconds for nothing. The queue keeps going out: a scan that
+     * arrives after its ranking froze gets the default points.
+     * READY -> LOCKED, activity checks and change notices stopped
+     */
+    fun onHidden() {
+        shown = false
+        lock()
+        watchers?.cancel()
+        watchers = null
+    }
+
+    /**
+     * Starts background loops: the sender while logged in, the rest only
+     * while on screen.
      * () -> sender, activity, roster, board, events running
      */
     private fun startLoops() {
-        if (loops?.isActive == true) return
-        loops = scope.launch {
-            launch { senderLoop() }
-            launch { activityLoop() }
-            launch { rosterLoop() }
-            launch { boardLoop() }
-            launch { eventsLoop() }
+        if (api.token == null) return
+        if (sender?.isActive != true) sender = scope.launch { senderLoop() }
+        if (shown && watchers?.isActive != true) {
+            watchers = scope.launch {
+                launch { activityLoop() }
+                launch { rosterLoop() }
+                launch { boardLoop() }
+                launch { eventsLoop() }
+            }
         }
     }
+
+    /**
+     * The server's time now, whatever the phone's clock says.
+     * phone 5 min fast -> server time
+     */
+    fun serverNow(): Long = scanner.serverNowMs(SystemClock.elapsedRealtime(), System.currentTimeMillis())
 
     /**
      * Listens for changes.
@@ -617,12 +717,14 @@ class Controller(
         while (scope.isActive) {
             val body = io { scanner.nextBatchBody(BATCH.toUInt()) }
             if (body == null) {
-                withTimeoutOrNull(IDLE_FLUSH_MS) { flushSignal.receive() }
+                // Nothing to send until the next tap, which signals.
+                flushSignal.receive()
                 continue
             }
             try {
-                val reply = api.post("/v1/scans", body)
-                val outcome = io { scanner.applyResponse(reply.body, reply.sentAtMs, reply.receivedAtMs) }
+                val outcome = api.exchange("/v1/scans", body) { reply ->
+                    scanner.applyResponse(reply.body, reply.sentAtMs, reply.receivedAtMs)
+                }
                 backoff = MIN_BACKOFF_MS
                 applyOutcome(outcome)
             } catch (e: ApiException) {
@@ -675,20 +777,29 @@ class Controller(
     }
 
     /**
-     * Polls running activity.
+     * Polls running activity, while on screen.
      * every few seconds -> state.activity = Relay
      */
     private suspend fun activityLoop() {
         while (scope.isActive) {
             try {
-                val reply = api.get("/v1/activity/current", activityEtag)
-                if (reply.notModified) {
-                    reply.serverTimeMs?.let { scanner.observeClock(reply.sentAtMs, it, reply.receivedAtMs) }
+                // Null when the tag says nothing changed.
+                val fresh = api.exchange("/v1/activity/current", etag = activityEtag) { reply ->
+                    if (reply.notModified) {
+                        reply.serverTimeMs?.let { scanner.observeClock(reply.sentAtMs, it, reply.receivedAtMs) }
+                        null
+                    } else {
+                        ActivityCheck(
+                            scanner.applyActivityStatus(reply.body, reply.sentAtMs, reply.receivedAtMs),
+                            reply.etag,
+                        )
+                    }
+                }
+                if (fresh == null) {
                     _state.update { it.copy(online = true) }
                 } else {
-                    val current = scanner.applyActivityStatus(reply.body, reply.sentAtMs, reply.receivedAtMs)
-                    activityEtag = reply.etag
-                    _state.update { it.copy(activity = current, online = true) }
+                    activityEtag = fresh.etag
+                    _state.update { it.copy(activity = fresh.activity, online = true) }
                 }
             } catch (e: ApiException) {
                 handle(e)
@@ -709,8 +820,7 @@ class Controller(
             try {
                 val since = io { scanner.rosterSince() }
                 val path = if (since == null) "/v1/roster" else "/v1/roster?since=$since"
-                val body = api.get(path).body
-                io { scanner.applyRoster(body) }
+                api.get(path) { scanner.applyRoster(it) }
             } catch (e: ApiException) {
                 handle(e)
             } catch (_: IOException) {
@@ -788,6 +898,9 @@ class Controller(
      */
     private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { block() }
 
+    /** A full answer to the activity check, with the tag naming it. */
+    private class ActivityCheck(val activity: ActivityView?, val etag: String?)
+
     private companion object {
         const val MAX_UNLOCK_ATTEMPTS = 5
         const val AWARD_ATTEMPTS = 3
@@ -795,7 +908,6 @@ class Controller(
         const val MAX_CARDS = 30
         const val MIN_BACKOFF_MS = 1_000L
         const val MAX_BACKOFF_MS = 15_000L
-        const val IDLE_FLUSH_MS = 3_000L
         const val ACTIVITY_POLL_MS = 5_000L
         const val ROSTER_POLL_MS = 60_000L
     }

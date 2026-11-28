@@ -17,6 +17,10 @@ use pm_core::wire::{
     Schedule, SessionInfo, Source, StageInput, TagResponse, TeamAwardRequest, TeamAwardResponse,
     TeamBoard, User, UserInput,
 };
+use pm_core::wire::{
+    GuardianPermit, NamedRow, ParticipantDeleted, Registration, RegistrationBook,
+    RegistrationImportResponse, SizeItem, SizeReply, StaffMember,
+};
 use pm_server::middleware::now_ms;
 use pm_server::{AppState, app};
 use serde::Serialize;
@@ -578,6 +582,56 @@ async fn an_excel_file_imports_with_churches(pool: PgPool) {
     );
 }
 
+/// Rows without a number take the next ones after the highest, in file
+/// order, stepping around numbers other rows ask for; a church is found
+/// whatever its case, and created once however it is spelt.
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn an_import_numbers_rows_around_the_ones_given(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 2).await;
+    let norte = admin
+        .post(
+            "/v1/churches",
+            &ChurchInput {
+                name: "Norte".into(),
+                address: None,
+            },
+        )
+        .await
+        .ok::<Saved>()
+        .id;
+
+    let csv = "numero,nombre,apellido,iglesia\n,Ana,Gómez,central\n3,Luis,Pérez,Central\n,Eva,Ruiz,NORTE\n";
+    let resp: ImportResponse = admin
+        .post(
+            "/v1/participants/import",
+            &ImportRequest {
+                file_name: "lista.csv".into(),
+                bytes: csv.as_bytes().to_vec(),
+            },
+        )
+        .await
+        .ok();
+    assert_eq!(
+        (resp.imported, resp.errors.len()),
+        (3, 0),
+        "{:?}",
+        resp.errors
+    );
+
+    let list: Vec<Participant> = admin.get("/v1/participants").await.ok();
+    let find = |name: &str| list.iter().find(|p| p.first_name == name).unwrap();
+    assert_eq!(
+        (find("Ana").number, find("Luis").number, find("Eva").number),
+        (4, 3, 5),
+        "#3 is Luis's, so Ana takes #4"
+    );
+    assert_eq!(find("Eva").church_id, Some(norte), "the saved church");
+    assert_eq!(find("Ana").church_id, find("Luis").church_id);
+    let churches: Vec<Church> = admin.get("/v1/churches").await.ok();
+    assert_eq!(churches.len(), 2, "one new church for both spellings");
+}
+
 // ------------------------------------------------------------- schedule
 
 #[sqlx::test(migrator = "MIGRATIONS")]
@@ -595,8 +649,28 @@ async fn the_schedule_shows_stages_teams_and_contests(pool: PgPool) {
         .iter()
         .map(|t| (t.name.as_str(), t.members))
         .collect();
-    assert_eq!(names, vec![("1–20", 20), ("21–40", 20), ("41–60", 5)]);
+    assert_eq!(
+        names,
+        vec![("1–20", 20), ("21–45", 25)],
+        "a short last block (5 left) joins the one before, as on the carnets"
+    );
     assert_eq!(s.stages[1].teams.len(), 10);
+
+    // Five more make ten left over: enough for a block of their own, and
+    // the one before gets its plain name back.
+    for i in 46..=50 {
+        admin
+            .post("/v1/participants", &person(&format!("Nombre{i}"), "X"))
+            .await
+            .ok::<Saved>();
+    }
+    let s: Schedule = admin.get("/v1/schedule").await.ok();
+    let names: Vec<_> = s.stages[0]
+        .teams
+        .iter()
+        .map(|t| (t.name.as_str(), t.members))
+        .collect();
+    assert_eq!(names, vec![("1–20", 20), ("21–40", 20), ("41–50", 10)]);
 
     let c = &s.stages[0].contests[0];
     assert_eq!((c.kind, c.state), (ContestKind::Team, RunState::Pending));
@@ -869,6 +943,59 @@ async fn a_scan_activity_runs_end_to_end(pool: PgPool) {
         .await
         .ok();
     assert_eq!(resp.results[0].status, ScanStatus::NoActiveActivity);
+}
+
+/// A backlog sent in one batch is recorded in the order sent, each tap
+/// seeing the ones before it: the same shirt again is a duplicate, the same
+/// scan again a retry, and every answer comes back in its place.
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn one_batch_records_its_taps_in_order(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 2).await;
+    start_race(&admin, &[10, 9]).await;
+    // Tapped after the start and before the batch reaches the server, so no
+    // time is moved and the order is certain.
+    let at = now_ms();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let first = ScanRequest {
+        tapped_at_ms: at,
+        ..tap(code_of(&pool, 1).await)
+    };
+    let second = ScanRequest {
+        tapped_at_ms: at + 10,
+        ..tap(code_of(&pool, 2).await)
+    };
+    let same_shirt = ScanRequest {
+        client_scan_id: new_client_scan_id(),
+        tapped_at_ms: at + 20,
+        ..first.clone()
+    };
+    let scans = vec![first.clone(), second, same_shirt, first];
+
+    let resp: ScanBatchResponse = admin
+        .post(
+            "/v1/scans",
+            &ScanBatch {
+                scans: scans.clone(),
+            },
+        )
+        .await
+        .ok();
+    let got: Vec<_> = resp
+        .results
+        .iter()
+        .map(|r| (r.client_scan_id, r.status, r.points_awarded, r.position))
+        .collect();
+    let id = |i: usize| scans[i].client_scan_id;
+    assert_eq!(
+        got,
+        vec![
+            (id(0), ScanStatus::Ok, Some(10), Some(1)),
+            (id(1), ScanStatus::Ok, Some(9), Some(2)),
+            (id(2), ScanStatus::Duplicate, Some(0), None),
+            (id(3), ScanStatus::AlreadyProcessed, Some(10), Some(1)),
+        ]
+    );
 }
 
 #[sqlx::test(migrator = "MIGRATIONS")]
@@ -1330,6 +1457,86 @@ async fn a_mistaken_scan_can_be_cancelled(pool: PgPool) {
     );
 }
 
+/// An open history loads in full once, then only the rows written since.
+/// Once rows it already shows change, by a cancelled scan or a reset
+/// activity, the next load is a full one again.
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn a_history_loads_in_full_once_then_only_what_is_new(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 1).await;
+    start_race(&admin, &[10]).await;
+    let id = id_of(&pool, 1).await;
+    let path = format!("/v1/participants/{id}/history");
+    let since = |h: &PointHistory| {
+        let newest = h.entries.first().map_or(0, |e| e.id);
+        format!("{path}?after={newest}&revision={}", h.revision)
+    };
+
+    let scan = tap(code_of(&pool, 1).await);
+    admin
+        .post(
+            "/v1/scans",
+            &ScanBatch {
+                scans: vec![scan.clone()],
+            },
+        )
+        .await
+        .ok::<ScanBatchResponse>();
+    let full: PointHistory = admin.get(&path).await.ok();
+    assert_eq!(full.entries.len(), 1);
+
+    let nothing: PointHistory = admin.get(&since(&full)).await.ok();
+    assert!(nothing.entries.is_empty(), "nothing new");
+    assert_eq!((nothing.total, nothing.revision), (10, full.revision));
+
+    admin
+        .post(
+            &format!("/v1/participants/{id}/points"),
+            &adjustment(5, "Ayudó a recoger"),
+        )
+        .await
+        .ok::<PointsAdjusted>();
+    let more: PointHistory = admin.get(&since(&full)).await.ok();
+    assert_eq!(
+        more.entries.iter().map(|e| e.delta).collect::<Vec<_>>(),
+        vec![5],
+        "only the new row"
+    );
+    assert_eq!((more.total, more.revision), (15, full.revision));
+
+    // The scan's row, already sent, now shows as cancelled: all again.
+    admin
+        .post(
+            "/v1/scans/cancel",
+            &CancelScanRequest {
+                client_scan_id: scan.client_scan_id,
+                reason: "Camiseta equivocada".into(),
+            },
+        )
+        .await
+        .ok::<CancelScanResponse>();
+    let after_cancel: PointHistory = admin.get(&since(&more)).await.ok();
+    assert_ne!(after_cancel.revision, full.revision);
+    assert_eq!(
+        after_cancel.entries.len(),
+        3,
+        "the removal, the points by hand and the scan"
+    );
+    assert!(after_cancel.entries[2].cancelled);
+
+    // A reset deletes the activity's rows, including the change by hand
+    // made while it ran.
+    let activity = activity_of(&admin, "Carrera").await;
+    admin
+        .post(&format!("/v1/activities/{activity}/reset"), &())
+        .await
+        .ok::<Saved>();
+    let after_reset: PointHistory = admin.get(&since(&after_cancel)).await.ok();
+    assert_ne!(after_reset.revision, after_cancel.revision);
+    assert!(after_reset.entries.is_empty());
+    assert_eq!(after_reset.total, 0);
+}
+
 // ------------------------------------------------------ sessions and audit
 
 /// A lost phone is cut off from afar: the admin sees where a person is
@@ -1608,6 +1815,19 @@ async fn the_api_runs_the_event_on_a_role_that_cannot_touch_points(pool: PgPool)
         admin.get("/v1/reports/event.xlsx").await.status,
         StatusCode::OK
     );
+    let loaded: RegistrationImportResponse = admin
+        .post("/v1/registrations/import", &registration_workbook())
+        .await
+        .ok();
+    assert_eq!(
+        loaded.registrations, 3,
+        "the API's role writes the sign-up tables"
+    );
+    let third = id_of(&pool, 3).await;
+    admin
+        .post(&format!("/v1/participants/{third}/delete"), &())
+        .await
+        .ok::<ParticipantDeleted>();
 
     for sql in [
         "UPDATE participant_score SET total = 999",
@@ -1639,4 +1859,593 @@ async fn the_api_runs_the_event_on_a_role_that_cannot_touch_points(pool: PgPool)
             .await
             .unwrap();
     }
+}
+
+// ----------------------------------------------------------- registrations
+
+/// A small sign-up workbook like the organisers' one: the form (with its
+/// long headings), guardian permits, withdrawn names, staff and sizes.
+// Mostly the sheets' cells, written out.
+#[allow(clippy::too_many_lines)]
+fn registration_workbook() -> ImportRequest {
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let write = |sheet: &mut rust_xlsxwriter::Worksheet, rows: &[&[&str]]| {
+        for (r, row) in rows.iter().enumerate() {
+            for (c, cell) in row.iter().enumerate() {
+                if !cell.is_empty() {
+                    sheet
+                        .write_string(u32::try_from(r).unwrap(), u16::try_from(c).unwrap(), *cell)
+                        .unwrap();
+                }
+            }
+        }
+    };
+    let form = book
+        .add_worksheet()
+        .set_name("Respuestas de formulario 1")
+        .unwrap();
+    write(
+        form,
+        &[
+            &[
+                "Marca temporal",
+                "Dirección de correo electrónico",
+                "¿Quien está diligenciado este formulario?\n\nPor favor marque aquí",
+                "Nombres",
+                "Apellidos",
+                "Tipo de documento",
+                "Número de documento",
+                "Fecha de nacimiento",
+                "Talla de camisa:",
+                "Tipo de Sangre ",
+                "¿Es alérgico a algún medicamento? En caso de que si...",
+                "Nombre del representante legal (Padre/Madre/Hermano)",
+                "Número de documento 2",
+            ],
+            &[
+                "",
+                "ana@x.co",
+                "El asistente",
+                " NOMBRE1 ",
+                "apellido1",
+                "Tarjeta de identidad",
+                "111",
+                "",
+                "S",
+                "O+",
+                "Penicilina",
+                "Mamá Uno",
+                "999",
+            ],
+            &[
+                "",
+                "",
+                "El pastor",
+                "Nombre2",
+                "Apellido2",
+                "",
+                "222",
+                "",
+                "M",
+                "A+",
+                "No",
+                "",
+                "",
+            ],
+            &[
+                "",
+                "",
+                "",
+                "Alguien",
+                "Desconocido",
+                "",
+                "",
+                "",
+                "L",
+                "",
+                "",
+                "",
+                "",
+            ],
+        ],
+    );
+    form.write_datetime(
+        1,
+        0,
+        rust_xlsxwriter::ExcelDateTime::parse_from_str("2026-10-22 08:31:00").unwrap(),
+    )
+    .unwrap();
+    form.write_number(1, 7, 40850.0).unwrap();
+    let doc = book.add_worksheet().set_name("doc").unwrap();
+    write(
+        doc,
+        &[
+            &["Nombre", "Apellido", "Edad", "Acudiente", "Autoriza?", ""],
+            &["Nombre1", "Apellido1", "14", "Mamá Uno", "Autorizo", "done"],
+        ],
+    );
+    write(
+        book.add_worksheet().set_name("Names not going").unwrap(),
+        &[&["ELIMINADOS"], &["PERSONA RETIRADA"]],
+    );
+    write(
+        book.add_worksheet().set_name("Games").unwrap(),
+        &[&["Juan David"], &["Ingrid"]],
+    );
+    write(
+        book.add_worksheet().set_name("Sizes").unwrap(),
+        &[
+            &[
+                "Marca temporal",
+                "Dirección de correo electrónico",
+                "¿Quien está diligenciado?",
+                "Sexo",
+                "Talla de camisa:",
+                "Column1",
+                "Column2",
+            ],
+            &[
+                "",
+                "ana@x.co",
+                "El asistente",
+                "Femenino",
+                "XS",
+                "Masculino",
+                "S",
+            ],
+        ],
+    );
+    ImportRequest {
+        file_name: "LAST V.xlsx".into(),
+        bytes: book.save_to_buffer().unwrap(),
+    }
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn the_sign_up_workbook_loads_linked_to_participants(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 3).await;
+
+    let loaded: RegistrationImportResponse = admin
+        .post("/v1/registrations/import", &registration_workbook())
+        .await
+        .ok();
+    assert_eq!(
+        (
+            loaded.registrations,
+            loaded.linked,
+            loaded.permits,
+            loaded.withdrawn,
+            loaded.staff,
+            loaded.size_replies
+        ),
+        (3, 2, 1, 1, 2, 1),
+        "{:?}",
+        loaded.notes
+    );
+    assert!(
+        loaded
+            .notes
+            .iter()
+            .any(|n| n.contains("Alguien Desconocido")),
+        "an unmatched form is reported: {:?}",
+        loaded.notes
+    );
+
+    let book: RegistrationBook = admin.get("/v1/registrations").await.ok();
+    let first = &book.registrations[0];
+    assert_eq!(first.number, Some(1), "matched ignoring case and spaces");
+    assert_eq!(first.submitted_at.as_deref(), Some("2026-10-22 08:31"));
+    assert_eq!(
+        first.birth_date.as_deref(),
+        Some("2011-11-03"),
+        "a date typed as a number"
+    );
+    assert_eq!(first.allergies.as_deref(), Some("Penicilina"));
+    assert_eq!(
+        (
+            first.doc_number.as_deref(),
+            first.guardian_doc_number.as_deref()
+        ),
+        (Some("111"), Some("999")),
+        "the two document columns are told apart"
+    );
+    assert_eq!(
+        book.registrations[2].number, None,
+        "unmatched rows are kept"
+    );
+    assert_eq!(book.permits[0].number, Some(1));
+    assert_eq!(book.permits[0].status.as_deref(), Some("done"));
+    assert_eq!(book.withdrawn[0].name, "PERSONA RETIRADA");
+    assert_eq!(book.staff.len(), 2);
+    assert_eq!(book.size_replies[0].items.len(), 2);
+
+    // Roles set on the page outlive a new upload, for names still listed.
+    let ingrid = book.staff.iter().find(|s| s.name == "Ingrid").unwrap();
+    admin
+        .post(
+            &format!("/v1/registrations/staff/{}", ingrid.id),
+            &StaffMember {
+                id: ingrid.id,
+                name: "Ingrid".into(),
+                roles: vec!["Junta de zona".into()],
+                zone: Some(6),
+            },
+        )
+        .await
+        .ok::<Saved>();
+
+    // Uploading again replaces, rather than adds to, what was there.
+    admin
+        .post("/v1/registrations/import", &registration_workbook())
+        .await
+        .ok::<RegistrationImportResponse>();
+    let again: RegistrationBook = admin.get("/v1/registrations").await.ok();
+    assert_eq!(again.registrations.len(), 3);
+    assert_eq!(again.staff.len(), 2);
+    assert_eq!(
+        again
+            .staff
+            .iter()
+            .find(|s| s.name == "Ingrid")
+            .unwrap()
+            .roles,
+        vec!["Junta de zona"]
+    );
+}
+
+#[sqlx::test(migrator = "MIGRATIONS")]
+#[allow(clippy::too_many_lines)]
+async fn the_admin_adds_edits_and_deletes_sign_up_rows(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 3).await;
+
+    // A form linked by number; a second one for the same person is refused.
+    let form = Registration {
+        number: Some(3),
+        first_name: " Nombre3 ".into(),
+        birth_date: Some("2012-04-21".into()),
+        blood_type: Some("O-".into()),
+        ..Registration::default()
+    };
+    let saved: Saved = admin.post("/v1/registrations/forms", &form).await.ok();
+    let (status, error) = admin.post("/v1/registrations/forms", &form).await.error();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        error.message.contains("ya tiene un formulario"),
+        "{}",
+        error.message
+    );
+    let bad_date = Registration {
+        birth_date: Some("21/04/2012".into()),
+        number: None,
+        ..form.clone()
+    };
+    assert_eq!(
+        admin
+            .post("/v1/registrations/forms", &bad_date)
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    let unknown = Registration {
+        number: Some(99),
+        ..form.clone()
+    };
+    assert_eq!(
+        admin.post("/v1/registrations/forms", &unknown).await.status,
+        StatusCode::BAD_REQUEST,
+        "no participant #99"
+    );
+
+    // Edit: a new blood type, and unlinked.
+    admin
+        .post(
+            &format!("/v1/registrations/forms/{}", saved.id),
+            &Registration {
+                number: None,
+                blood_type: Some("AB+".into()),
+                ..form.clone()
+            },
+        )
+        .await
+        .ok::<Saved>();
+    let book: RegistrationBook = admin.get("/v1/registrations").await.ok();
+    assert_eq!(book.registrations.len(), 1);
+    assert_eq!(book.registrations[0].first_name, "Nombre3", "trimmed");
+    assert_eq!(book.registrations[0].blood_type.as_deref(), Some("AB+"));
+    assert_eq!(book.registrations[0].number, None);
+
+    let permit: Saved = admin
+        .post(
+            "/v1/registrations/permits",
+            &GuardianPermit {
+                number: Some(2),
+                first_name: "Nombre2".into(),
+                status: Some("asked".into()),
+                ..GuardianPermit::default()
+            },
+        )
+        .await
+        .ok();
+    let staff: Saved = admin
+        .post(
+            "/v1/registrations/staff",
+            &StaffMember {
+                id: 0,
+                name: "Mario".into(),
+                roles: vec!["Líder".into(), "pastor".into()],
+                zone: None,
+            },
+        )
+        .await
+        .ok();
+    admin
+        .post(
+            &format!("/v1/registrations/staff/{}", staff.id),
+            &StaffMember {
+                id: 0,
+                name: "Mario R.".into(),
+                roles: vec!["Líder de zona".into(), "Pastor".into()],
+                zone: None,
+            },
+        )
+        .await
+        .ok::<Saved>();
+    admin
+        .post(
+            "/v1/registrations/withdrawn",
+            &NamedRow {
+                id: 0,
+                name: "Pedro".into(),
+            },
+        )
+        .await
+        .ok::<Saved>();
+    let sizes: Saved = admin
+        .post(
+            "/v1/registrations/sizes",
+            &SizeReply {
+                email: Some("a@b.co".into()),
+                items: vec![
+                    SizeItem {
+                        sex: Some("Femenino".into()),
+                        size: Some("XS".into()),
+                    },
+                    SizeItem {
+                        sex: None,
+                        size: None,
+                    },
+                ],
+                ..SizeReply::default()
+            },
+        )
+        .await
+        .ok();
+
+    let book: RegistrationBook = admin.get("/v1/registrations").await.ok();
+    assert_eq!(book.permits[0].number, Some(2));
+    assert_eq!(book.staff[0].name, "Mario R.");
+    assert_eq!(
+        book.staff[0].roles,
+        vec!["Pastor", "Líder de zona"],
+        "STAFF_ROLES order"
+    );
+    let (status, _) = admin
+        .post(
+            "/v1/registrations/staff",
+            &StaffMember {
+                id: 0,
+                name: "X".into(),
+                roles: vec!["Jefe".into()],
+                zone: None,
+            },
+        )
+        .await
+        .error();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "only known roles");
+    let (status, _) = admin
+        .post(
+            "/v1/registrations/staff",
+            &StaffMember {
+                id: 0,
+                name: "X".into(),
+                roles: vec![],
+                zone: Some(0),
+            },
+        )
+        .await
+        .error();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "zones are 1 to 99");
+    assert_eq!(book.withdrawn.len(), 1);
+    assert_eq!(
+        book.size_replies[0].items.len(),
+        1,
+        "blank pairs are dropped"
+    );
+
+    for path in [
+        format!("/v1/registrations/forms/{}/delete", saved.id),
+        format!("/v1/registrations/permits/{}/delete", permit.id),
+        format!("/v1/registrations/staff/{}/delete", staff.id),
+        format!("/v1/registrations/sizes/{}/delete", sizes.id),
+    ] {
+        admin.post(&path, &()).await.ok::<Saved>();
+    }
+    assert_eq!(
+        admin
+            .post(&format!("/v1/registrations/staff/{}/delete", staff.id), &())
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let book: RegistrationBook = admin.get("/v1/registrations").await.ok();
+    assert!(book.registrations.is_empty() && book.permits.is_empty() && book.staff.is_empty());
+    assert!(book.size_replies.is_empty());
+    assert_eq!(book.withdrawn.len(), 1);
+
+    // Staff never see any of it.
+    admin
+        .post("/v1/users", &staff_input("staff1", vec![]))
+        .await
+        .ok::<Saved>();
+    let staff_user = Client::login(&pool, "staff1", "clave-staff-1").await;
+    assert_eq!(
+        staff_user.get("/v1/registrations").await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        staff_user
+            .post(
+                "/v1/registrations/staff",
+                &StaffMember {
+                    id: 0,
+                    name: "X".into(),
+                    roles: vec![],
+                    zone: None,
+                }
+            )
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+}
+
+// ------------------------------------------------------- deleting people
+
+/// Deleting someone moves the last number into the gap, tells the phones,
+/// keeps their sign-up form unlinked, and is refused once they have points.
+#[sqlx::test(migrator = "MIGRATIONS")]
+async fn a_deleted_participant_s_number_goes_to_the_last_one(pool: PgPool) {
+    let admin = admin(&pool).await;
+    people(&admin, 5).await;
+    let before: RosterResponse = admin.get("/v1/roster").await.ok();
+    let second = id_of(&pool, 2).await;
+    let fifth_code = code_of(&pool, 5).await;
+    let second_code = code_of(&pool, 2).await;
+    admin
+        .post(
+            "/v1/registrations/forms",
+            &Registration {
+                number: Some(2),
+                first_name: "Nombre2".into(),
+                ..Registration::default()
+            },
+        )
+        .await
+        .ok::<Saved>();
+
+    let deleted: ParticipantDeleted = admin
+        .post(&format!("/v1/participants/{second}/delete"), &())
+        .await
+        .ok();
+    assert_eq!(
+        deleted,
+        ParticipantDeleted {
+            number: 2,
+            moved_name: Some("Nombre5 Apellido5".into()),
+            moved_from: Some(5),
+        }
+    );
+    let list: Vec<Participant> = admin.get("/v1/participants").await.ok();
+    assert_eq!(
+        list.iter()
+            .map(|p| (p.number, p.first_name.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (1, "Nombre1"),
+            (2, "Nombre5"),
+            (3, "Nombre3"),
+            (4, "Nombre4")
+        ],
+        "numbers stay 1..N; only the last one moved"
+    );
+    assert_eq!(
+        code_of(&pool, 2).await,
+        fifth_code,
+        "the one who moved keeps their chip code"
+    );
+
+    // Phones learn both: the new #2, and that the old one is gone.
+    let delta: RosterResponse = admin
+        .get(&format!("/v1/roster?since={}", before.version))
+        .await
+        .ok();
+    let gone = delta
+        .entries
+        .iter()
+        .find(|e| e.code == second_code)
+        .expect("deletion sent");
+    assert!(!gone.active, "sent as inactive");
+    assert!(
+        delta
+            .entries
+            .iter()
+            .any(|e| e.code == fifth_code && e.number == 2 && e.active)
+    );
+    let full: RosterResponse = admin.get("/v1/roster").await.ok();
+    assert_eq!(
+        full.entries.len(),
+        4,
+        "a full download has no deleted people"
+    );
+
+    let book: RegistrationBook = admin.get("/v1/registrations").await.ok();
+    assert_eq!(
+        book.registrations[0].number, None,
+        "their form stays, unlinked"
+    );
+
+    // The last one has no one after them to move.
+    let last = id_of(&pool, 4).await;
+    let deleted: ParticipantDeleted = admin
+        .post(&format!("/v1/participants/{last}/delete"), &())
+        .await
+        .ok();
+    assert_eq!((deleted.number, deleted.moved_from), (4, None));
+
+    // A new person gets the next number after the highest.
+    admin
+        .post("/v1/participants", &person("Nueva", "Persona"))
+        .await
+        .ok::<Saved>();
+    let list: Vec<Participant> = admin.get("/v1/participants").await.ok();
+    assert_eq!(list.last().map(|p| p.number), Some(4));
+
+    // Someone with points is kept: deactivate them instead.
+    let first = id_of(&pool, 1).await;
+    admin
+        .post(
+            &format!("/v1/participants/{first}/points"),
+            &adjustment(3, "Ayudó"),
+        )
+        .await
+        .ok::<PointsAdjusted>();
+    let (status, error) = admin
+        .post(&format!("/v1/participants/{first}/delete"), &())
+        .await
+        .error();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error.message.contains("inactivo"), "{}", error.message);
+
+    // Staff may not delete anyone.
+    admin
+        .post("/v1/users", &staff_input("staff1", vec![]))
+        .await
+        .ok::<Saved>();
+    let staff = Client::login(&pool, "staff1", "clave-staff-1").await;
+    let third = id_of(&pool, 3).await;
+    assert_eq!(
+        staff
+            .post(&format!("/v1/participants/{third}/delete"), &())
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    let problems: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM check_invariants()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(problems, 0);
 }

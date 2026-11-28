@@ -144,7 +144,7 @@
 <section class="stack">
   <div class="row spread">
     <h1>Usuarios</h1>
-    <button class="primary" onclick={newUser}>Nuevo usuario</button>
+    <button class="primary" onclick={newUser}>Nuevo</button>
   </div>
   {#if error}<p class="error">{error}</p>{/if}
   {#if message && !error}<p class="ok">{message}</p>{/if}
@@ -164,12 +164,24 @@
           </select>
         </label>
         <label>
-          Contraseña {form.id ? "(dejar vacía para no cambiarla)" : ""}
-          <PasswordInput bind:value={form.password} autocomplete="new-password" required={!form.id} minlength={8} />
+          Contraseña
+          <PasswordInput
+            bind:value={form.password}
+            autocomplete="new-password"
+            placeholder={form.id ? "Sin cambios" : ""}
+            required={!form.id}
+            minlength={8}
+          />
         </label>
         <label>
-          Código de acceso, 4 a 8 dígitos {form.has_access_code ? "(ya tiene uno)" : ""}
-          <input inputmode="numeric" pattern={"[0-9]{4,8}"} bind:value={form.access_code} autocomplete="off" />
+          Código (4–8 dígitos)
+          <input
+            inputmode="numeric"
+            pattern={"[0-9]{4,8}"}
+            bind:value={form.access_code}
+            placeholder={form.has_access_code ? "Sin cambios" : ""}
+            autocomplete="off"
+          />
         </label>
         <label class="check"><input type="checkbox" bind:checked={form.active} /> Activo</label>
       </div>
@@ -189,7 +201,7 @@
           {/each}
         </div>
 
-        <h3>Equipos que puede calificar</h3>
+        <h3>Equipos</h3>
         {#each schedule?.stages ?? [] as stage (stage.id)}
           {#if stage.teams.length}
             <p class="muted small">{stage.name}</p>

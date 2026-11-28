@@ -70,23 +70,20 @@
 
   /**
    * Words contest delete.
-   * pending Relay -> "¿Eliminar el concurso «Relay»?"
+   * pending Relay -> "¿Eliminar «Relay»?"
    */
   function contestQuestion(c: ContestView): string {
-    return c.state === RunState.Pending
-      ? `¿Eliminar el concurso «${c.name}»?`
-      : `«${c.name}» ya se jugó. ${TAKES_POINTS}\n\n¿Eliminar el concurso?`;
+    const ask = `¿Eliminar «${c.name}»?`;
+    return c.state === RunState.Pending ? ask : `${ask} ${TAKES_POINTS}`;
   }
 
   /**
    * Words stage delete.
-   * Day 1 with 3 contests -> "¿Eliminar la etapa «Day 1» ... 3 concursos?"
+   * Day 1 -> "¿Eliminar la etapa «Day 1» con sus equipos y concursos?"
    */
   function stageQuestion(stage: StageView): string {
-    const base = `¿Eliminar la etapa «${stage.name}» con sus equipos y sus ${stage.contests.length} concursos?`;
-    return stage.contests.every((c) => c.state === RunState.Pending)
-      ? base
-      : `Algunos concursos de esta etapa ya se jugaron. ${TAKES_POINTS}\n\n${base}`;
+    const ask = `¿Eliminar la etapa «${stage.name}» con sus equipos y concursos?`;
+    return stage.contests.every((c) => c.state === RunState.Pending) ? ask : `${ask} ${TAKES_POINTS}`;
   }
 
   /**
@@ -100,10 +97,7 @@
    * Relay (ended) -> Relay pending, points removed
    */
   async function reset(c: ContestView) {
-    const question =
-      `¿Reiniciar «${c.name}»? ${TAKES_POINTS}\n\n` +
-      "Quedará «Pendiente» y no empezará hasta que la inicie en «En vivo».";
-    await remove(`/v1/activities/${c.activity_id}/reset`, question, `«${c.name}» quedó sin iniciar`);
+    await remove(`/v1/activities/${c.activity_id}/reset`, `¿Reiniciar «${c.name}»? ${TAKES_POINTS}`, "Reiniciado");
   }
 
   /**
@@ -253,7 +247,7 @@
     const kind = Number(f.kind) as ContestKind;
     const ladder = kind === ContestKind.FixedScan ? [] : parseLadder(f.ladder);
     if (ladder === null) {
-      error = "La tabla de puntos debe ser una lista de números, por ejemplo: 10, 9, 8";
+      error = "Puntos: números separados por comas";
       return;
     }
     const body: ContestInput = {
@@ -276,9 +270,6 @@
     <h1>Programa</h1>
     {#if canEdit}<button class="primary" onclick={newStage}>Nueva etapa</button>{/if}
   </div>
-  <p class="muted">
-    Ningún concurso empieza solo: queda «Pendiente» hasta que lo inicie en «En vivo» con «Iniciar ahora».
-  </p>
   {#if error}<p class="error">{error}</p>{/if}
   {#if message && !error}<p class="ok">{message}</p>{/if}
 
@@ -290,7 +281,7 @@
         <label>Nombre <input bind:value={stageForm.name} required /></label>
         <label>Orden <input type="number" bind:value={stageForm.sort_order} /></label>
         <label>
-          Cómo se forman los equipos
+          Equipos
           <select bind:value={stageForm.grouping}>
             {#each Object.values(Grouping) as g (g)}
               <option value={g}>{groupingLabel[g]}</option>
@@ -298,13 +289,9 @@
           </select>
         </label>
         {#if Number(stageForm.grouping) === Grouping.Blocks}
-          <label>Participantes por bloque <input type="number" min="1" bind:value={stageForm.block} required /></label>
+          <label>Por bloque <input type="number" min="1" bind:value={stageForm.block} required /></label>
         {/if}
       </div>
-      <p class="muted small">
-        Los equipos se calculan con el número de cada participante. Solo se pueden cambiar mientras
-        ninguna actividad de la etapa haya comenzado.
-      </p>
       {#if error}<p class="error">{error}</p>{/if}
       <div class="row">
         <button class="primary" type="submit" disabled={busy}>Guardar</button>
@@ -319,7 +306,7 @@
     <form class="panel" onsubmit={submitContest}>
       <h2>{contestForm.id ? "Editar concurso" : "Nuevo concurso"}</h2>
       {#if contestForm.locked}
-        <p class="muted">La actividad ya comenzó: solo se puede cambiar el nombre, la descripción y el orden.</p>
+        <p class="muted">Ya comenzó: solo nombre, descripción y orden.</p>
       {/if}
       <div class="grid">
         <label>Nombre <input bind:value={contestForm.name} required /></label>
@@ -332,7 +319,7 @@
             {/each}
           </select>
         </label>
-        <label>Hora prevista <input type="datetime-local" bind:value={contestForm.planned} /></label>
+        <label>Hora <input type="datetime-local" bind:value={contestForm.planned} /></label>
       </div>
       <label>Descripción <input bind:value={contestForm.description} /></label>
 
@@ -343,14 +330,12 @@
         </label>
       {:else}
         <label>
-          {Number(contestForm.kind) === ContestKind.Team
-            ? "Puntos por puesto del equipo (1.º, 2.º, 3.º…)"
-            : "Puntos por orden de llegada (1.º, 2.º, 3.º…)"}
+          Puntos por puesto
           <input bind:value={contestForm.ladder} disabled={contestForm.locked} placeholder="10, 9, 8, 7" />
         </label>
         {#if Number(contestForm.kind) === ContestKind.RankedScan}
           <label>
-            Puntos para quien llegue después de la tabla
+            Puntos para los demás
             <input type="number" min="0" bind:value={contestForm.fallback} disabled={contestForm.locked} />
           </label>
         {/if}
@@ -370,14 +355,14 @@
         <h2>{stage.name}</h2>
         {#if canEdit}
           <span class="row">
-            <button class="ghost" onclick={() => editStage(stage)}>Editar etapa</button>
+            <button class="ghost" onclick={() => editStage(stage)}>Editar</button>
             <button onclick={() => newContest(stage)}>Nuevo concurso</button>
             {#if canRemove(stage.contests.map((c) => c.state))}
               <button
                 class="ghost"
                 disabled={busy}
                 onclick={() => remove(`/v1/stages/${stage.id}/delete`, stageQuestion(stage), "Etapa eliminada")}
-                >Eliminar etapa</button
+                >Eliminar</button
               >
             {/if}
           </span>
@@ -402,7 +387,7 @@
             <tr>
               <td>
                 <strong>{c.name}</strong>
-                {#if c.planned_start_ms}<div class="muted small">Previsto: {when(c.planned_start_ms)}</div>{/if}
+                {#if c.planned_start_ms}<div class="muted small">{when(c.planned_start_ms)}</div>{/if}
               </td>
               <td>{kindLabel[c.kind]}</td>
               <td class="small">
@@ -438,6 +423,6 @@
   {/each}
 
   {#if schedule && schedule.stages.length === 0}
-    <p class="muted">Todavía no hay etapas.</p>
+    <p class="muted">Sin etapas.</p>
   {/if}
 </section>

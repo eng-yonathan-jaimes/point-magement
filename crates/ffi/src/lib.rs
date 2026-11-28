@@ -11,8 +11,8 @@
 //! Typical scan:
 //!
 //! ```text
-//! tag read ─▶ read_chip(payload) ─▶ enqueue(code, NFC, phone_now) ─▶ show name
-//!                                                                     │
+//! tag read ─▶ read_chip(payload) ─▶ enqueue(code, Nfc, since boot, wall) ─▶ show name
+//!                                                                          │
 //! next_batch_body() ─▶ OkHttp POST ─▶ apply_response(body) ─▶ show points
 //! ```
 
@@ -628,6 +628,13 @@ impl Scanner {
         ));
     }
 
+    /// The server's time now, from the same clocks as `enqueue`, so a
+    /// phone set to the wrong time still shows how long ago things were.
+    /// (since boot 2000, wall now) after a 5000 ms offset -> 7000
+    pub fn server_now_ms(&self, phone_clock_ms: i64, wall_clock_ms: i64) -> i64 {
+        self.corrected_now(phone_clock_ms, wall_clock_ms)
+    }
+
     /// Counts pending scans.
     /// scanner -> 3
     pub fn pending_count(&self) -> Result<u64, FfiError> {
@@ -788,6 +795,19 @@ mod tests {
         assert_eq!(out.pending, 0);
         assert_eq!(out.results[0].outcome, ScanOutcome::Ok);
         assert_eq!(out.results[0].new_total, Some(10));
+    }
+
+    #[test]
+    fn server_time_follows_the_measured_offset() {
+        let (s, _) = scanner();
+        let wall = 1_795_000_000_000;
+        assert_eq!(
+            s.server_now_ms(2_000, wall),
+            wall,
+            "the wall clock until measured"
+        );
+        s.observe_clock(1_000, 6_050, 1_100); // phone 5 s slow
+        assert_eq!(s.server_now_ms(2_000, wall), 7_000);
     }
 
     #[test]

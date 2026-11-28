@@ -42,6 +42,6 @@
     <button type="submit" class="primary" disabled={busy}>
       {busy ? "Entrando…" : "Entrar"}
     </button>
-    <a class="muted small" href={`#${routes.leaderboard}`}>Ver la tabla de posiciones</a>
+    <a class="muted small" href={`#${routes.leaderboard}`}>Tabla de posiciones</a>
   </form>
 </main>
